@@ -77,8 +77,12 @@ class Fake:
         for rel, text in (plan or {}).items():
             full = rel if os.path.isabs(rel) else os.path.join(wt, *rel.split("/"))
             os.makedirs(os.path.dirname(full), exist_ok=True)
-            with open(full, "w", encoding="utf-8") as f:
-                f.write(text)
+            if isinstance(text, bytes):                 # exact bytes for journals whose line endings matter
+                with open(full, "wb") as f:
+                    f.write(text)
+            else:
+                with open(full, "w", encoding="utf-8") as f:
+                    f.write(text)
         return res
 
 
@@ -389,6 +393,80 @@ def test_journal_is_append_only(env):
         con.execute("update event set kind='x'")
     with pytest.raises(sqlite3.DatabaseError):
         con.execute("delete from event")
+
+
+def test_changes_reads_full_base_and_head_even_with_default_quotepath(tmp_path):
+    wt = tmp_path / "repo"                             # no core.quotePath override: git quotes Cyrillic paths
+    wt.mkdir()
+    gitops.git(["init", "-q", "-b", "main"], str(wt))
+    cyr = "docs/journal/Отчёты недели.md"
+    before = {cyr: "old\n", "docs/journal/empty.md": "", "docs/journal/gone.md": "text\n",
+              "notes/HANDOFF.md": "one\n"}
+    after = {cyr: "old\nmore\n", "docs/journal/new.md": "fresh\n", "notes/HANDOFF.md": "one\ntwo\n"}
+    for rel, text in before.items():
+        p = wt / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(text.encode("utf-8"))
+    gitops.git(["add", "-A"], str(wt))
+    gitops.git(["commit", "-q", "-m", "base"], str(wt))
+    base = gitops.head(str(wt))
+    for rel in before:
+        if rel not in after:
+            (wt / rel).unlink()
+    for rel, text in after.items():
+        p = wt / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(text.encode("utf-8"))
+    gitops.git(["add", "-A"], str(wt))
+    gitops.git(["commit", "-q", "-m", "change"], str(wt))
+    ch = gitops.changes(str(wt), base)
+    assert set(ch) >= {"files", "lines", "added", "content"}
+    assert cyr in {f["path"] for f in ch["files"]}
+    assert ch["content"][cyr] == {"base": "old\n", "head": "old\nmore\n"}
+    assert ch["content"]["docs/journal/empty.md"] == {"base": "", "head": None}
+    assert ch["content"]["docs/journal/gone.md"] == {"base": "text\n", "head": None}
+    assert ch["content"]["docs/journal/new.md"] == {"base": None, "head": "fresh\n"}
+    assert "more" in ch["added"][cyr]
+
+
+def test_g0_append_only_line_rules_and_switches():
+    name = "docs/journal/a.md"
+    task = {"files": [name], "accept": []}
+
+    def problems(base, head, patterns=conf.DEFAULT_APPEND_ONLY):
+        ch = {"files": [{"status": "M", "path": name}], "lines": 2, "added": {},
+              "content": {name: {"base": base, "head": head}}}
+        return gates.g0(task, {"limits": {"files": 8, "lines": 400}, "append_only": patterns}, ch, "", "")
+
+    assert gates.journal_appended("one\n", "one\ntwo\n")
+    assert gates.journal_appended("", "first\n")
+    assert not gates.journal_appended("one", "one\ntwo\n")          # the old line ended differently
+    assert not gates.journal_appended("one\r\n", "one\nmore\n")     # CRLF turned into LF
+    assert not gates.journal_appended("one\ntwo\n", "two\none\n")   # a permutation
+    assert not gates.journal_appended("one\ntwo\n", "one\nadded\ntwo\n")
+    assert problems("one\n", "one\ntwo\n") == []
+    assert problems(None, "first\n") == []                          # a new journal is allowed
+    assert problems("one\n", "two\n") == ["журнал переписан задним числом: " + name]
+    assert problems("one\n", "two\n", []) == []                     # [] turns the gate off
+
+
+def test_append_only_journal_can_be_appended_by_an_attempt(env):
+    con, tmp = env
+    name = "docs/journal/history.md"
+    p = make(con, tmp, [dict(ADD, files=["calc.py", name], budget=1)])
+    journal = os.path.join(p["path"], *name.split("/"))
+    os.makedirs(os.path.dirname(journal), exist_ok=True)
+    with open(journal, "wb") as f:
+        f.write(b"old\n")
+    gitops.commit_all(p["path"], "seed journal")
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_ADD, name: b"old\nmore\n"}), log=lambda *_: None)
+    assert states(con)["add"] == "accepted"
+    t = db.tasks(con, p["id"])[0]
+    assert [a["outcome"] for a in db.attempts(con, t["id"])] == ["accepted"]
+    integ = os.path.join(conf.WT_DIR, "demo", "_integration")
+    assert gitops.git(["show", "HEAD:" + name], integ) == "old\nmore\n"
+    with open(journal, "rb") as f:
+        assert f.read() == b"old\n"                                 # the owner's journal is untouched before accept
 
 
 def test_lock_refuses_a_second_live_runner(env, monkeypatch):
