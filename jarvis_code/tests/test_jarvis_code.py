@@ -784,3 +784,46 @@ def test_g2_keeps_non_pytest_behavior(tmp_path):
     cfg = {"test": "echo done", "timeouts": {"test": 60}}
     problems, tail = gates.g2({"accept": []}, cfg, str(tmp_path))
     assert problems == [] and "done" in tail                           # a non-pytest command is unchanged
+
+
+def test_normalize_eol_gives_each_file_its_own_endings(tmp_path):
+    repo = str(tmp_path / "r")
+    os.makedirs(repo)
+    gitops.git(["init", "-q", "-b", "main"], repo)
+    files = {"lf.py": b"a\nb\n", "crlf.ps1": b"a\r\nb\r\n", "data.bin": b"\0\r\n", "kept.py": b"k\n"}
+    for name, data in files.items():
+        Path(repo, name).write_bytes(data)
+    gitops.git(["add", "-A"], repo)
+    gitops.git(["commit", "-q", "-m", "base"], repo)
+    base = gitops.head(repo)
+    Path(repo, "kept.py").write_bytes(b"k\r\nnew\r\n")             # the executor's own commit, CRLF inside
+    gitops.git(["add", "-A"], repo)
+    gitops.git(["commit", "-q", "-m", "executor"], repo)
+    Path(repo, "lf.py").write_bytes(b"a\r\nb\r\nc\r\n")            # a whole LF file written back with CRLF
+    Path(repo, "crlf.ps1").write_bytes(b"a\r\nb\r\nc\r\n")         # it had CRLF: its own endings
+    Path(repo, "data.bin").write_bytes(b"\0\r\n\r\n")              # binary: never touched
+    Path(repo, "new.py").write_bytes(b"x = 1\r\n")                 # a new file: LF, as the repository keeps
+    Path(repo, "run.cmd").write_bytes(b"@echo off\r\n")            # a new .cmd keeps CRLF
+    assert sorted(gitops.normalize_eol(repo, base)) == ["kept.py", "lf.py", "new.py"]
+    assert Path(repo, "lf.py").read_bytes() == b"a\nb\nc\n"
+    assert Path(repo, "kept.py").read_bytes() == b"k\nnew\n"
+    assert Path(repo, "new.py").read_bytes() == b"x = 1\n"
+    assert Path(repo, "crlf.ps1").read_bytes() == b"a\r\nb\r\nc\r\n"
+    assert Path(repo, "data.bin").read_bytes() == b"\0\r\n\r\n"
+    assert Path(repo, "run.cmd").read_bytes() == b"@echo off\r\n"
+
+
+def test_crlf_rewrite_of_a_whole_file_is_not_a_big_change(env):
+    """30.11.2026: swarm/smart wrote planner.py back with CRLF over LF; a 195-line change came to 1653 lines and
+    the size limit rejected it, again and again. The program restores the endings, the change is judged as it is."""
+    con, tmp = env
+    p = make(con, tmp, [ADD, MUL])
+    padded = "".join(f"# строка {i}\n" for i in range(300)) + GOOD_ADD
+    with_mul = padded + "\n\ndef mul(a, b):\n    return a * b\n"
+    fake = Fake({"calc.py": padded.encode()}, {"calc.py": with_mul.replace("\n", "\r\n").encode()})
+    s = orchestrator.run(con, "demo", executor=fake, log=lambda *_: None)
+    assert s["all_accepted"], states(con)
+    integ = os.path.join(conf.WT_DIR, "demo", "_integration")
+    assert b"\r\n" not in Path(integ, "calc.py").read_bytes()
+    rows = con.execute("select data from event where kind='eol'").fetchall()
+    assert rows and "calc.py" in rows[-1]["data"]

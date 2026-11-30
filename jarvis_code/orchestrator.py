@@ -245,6 +245,9 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
         db.event(con, "modal", prow["id"], t["id"], aid, secs=float(res.get("secs") or 0), wake=0)
     db.event(con, "executor", prow["id"], t["id"], aid, secs=res.get("secs"), tokens=res.get("tokens"),
              tools=len(res.get("tools") or []), error=(res.get("error") or "")[:500], quota=bool(res.get("quota")))
+    eol = gitops.normalize_eol(wt, base)        # CRLF written over LF files is not a change of the task
+    if eol:
+        db.event(con, "eol", prow["id"], t["id"], aid, files=eol)
     gitops.commit_all(wt, f"jc: {task['key']} попытка {n} ({model})")
     ch = gitops.changes(wt, base)
     report = res.get("text") or ""
