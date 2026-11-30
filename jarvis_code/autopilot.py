@@ -6,10 +6,10 @@ The Windows scheduler starts `python -m jarvis_code.autopilot` every 10 minutes 
 the stable copy (install-autopilot.ps1). One tick, for every project in <profile>/autopilot.json:
 1. no internet — nothing (attempts would fail and spend their budget): the next tick tries again;
 2. the project's lock is held by a live process — that run goes on, nothing to do;
-3. open tasks — `run` of the live code: the project's own checkout ("live", e.g. C:\\work\\jc-self, where the
-   "auto" mode promotes every accepted task), with JC_HOME pointing here for OpenCode, keys and the profile. The
-   live code crashed (a traceback in the run log) — the same run once more with the stable code of this copy, so a
-   bad self-change cannot stop the queue;
+3. open tasks — `run` of the live code, started as a process of its own (the tick does not wait for it): the
+   project's own checkout ("live", e.g. C:\\work\\jc-self, where the "auto" mode promotes every accepted task),
+   with JC_HOME pointing here for OpenCode, keys and the profile. The last live run crashed (a traceback in its part
+   of the run log) — the next run is the stable code of this copy, so a bad self-change cannot stop the queue;
 4. no open tasks — the next request from <profile>/backlog/<project>/*.md (by name): `plan`, `approve`, then the
    run of step 3. Planned — the file goes to done/; not planned three times — to failed/.
 Quotas need nothing here: every run makes waiting_quota tasks ready again (orchestrator.recover), and a model whose
@@ -110,6 +110,66 @@ def busy(name: str) -> int:
     return pid if pid and procs.pid_alive(pid) else 0
 
 
+def busy_any(name: str) -> int:
+    """The project's own run or any of its JARVIS Network slots (<project>@<worker>.lock) is alive."""
+    pid = busy(name)
+    if pid or not os.path.isdir(conf.LOCK_DIR):
+        return pid
+    for fn in os.listdir(conf.LOCK_DIR):
+        if fn.startswith(name + "@") and fn.endswith(".lock"):
+            pid = busy(fn[:-5])
+            if pid:
+                return pid
+    return 0
+
+
+def claimable(name: str) -> int:
+    """Tasks a new slot could take now (ready or to rework); the slot itself checks independence when it claims."""
+    if not os.path.exists(conf.DB_PATH):
+        return 0
+    con = sqlite3.connect(f"file:{conf.DB_PATH}?mode=ro", uri=True, timeout=30)
+    try:
+        return int(con.execute("select count(*) from task t join project p on p.id=t.project_id where p.name=? and "
+                               "t.state in ('ready','rework')", (name,)).fetchone()[0])
+    finally:
+        con.close()
+
+
+def network_tick(projects: dict, spawner, done: list) -> None:
+    """JARVIS Network on the master: keep the service up and open to the tailnet, and give every worker that is on
+    the line and free a slot in a project it may work on (autopilot.json "network": true, network.json projects)."""
+    from . import network
+    workers = network.config().get("workers") or {}
+    if not workers:
+        return
+    port = int(network.config().get("port") or network.PORT)
+    local = int(network.config().get("local_port") or network.LOCAL_PORT)
+    if not network.up(local):
+        spawner(["network", "serve"], conf.ROOT)
+        done.append("network_started")
+        log(f"сервис JARVIS Network не отвечал — запущен (127.0.0.1:{local}, в сети — порт {port})")
+    try:
+        st = subprocess.run(["tailscale", "serve", "status"], capture_output=True, text=True, timeout=20,
+                            creationflags=conf.NO_WINDOW).stdout
+        if f"127.0.0.1:{local}" not in st:
+            out = subprocess.run(["tailscale", "serve", "--bg", "--tcp", str(port), f"tcp://127.0.0.1:{local}"],
+                                 capture_output=True, text=True, timeout=30, creationflags=conf.NO_WINDOW)
+            log(f"tailscale serve для порта {port}: код {out.returncode} {(out.stdout + out.stderr).strip()[:200]}")
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        log(f"tailscale serve недоступен: {ex}")
+    for wid in workers:
+        if not network.available(wid) or any(busy(f"{p}@{wid}") for p in projects):
+            continue
+        for name, pc in projects.items():
+            if not pc.get("network") or not network.allowed(wid, name) or not claimable(name):
+                continue
+            log_file = os.path.join(conf.PROFILE, "logs", f"{name}@{wid}.log")
+            pid = spawner(["run", name, "--worker", wid, "--log", log_file], live_root(pc))
+            log(f"{name}: слот воркера {wid} открыт (процесс {pid})")
+            done.append(f"{name}@{wid}:run")
+            break
+
+
 def open_tasks(name: str) -> int:
     if not os.path.exists(conf.DB_PATH):
         return 0
@@ -180,11 +240,47 @@ def jc(args: list, pc: dict, caller=call, log_file: str = "") -> tuple:
     return rc, out
 
 
-def run_project(name: str, pc: dict, caller=call) -> None:
+def spawn(args: list, code_root: str) -> int:
+    """`python -m jarvis_code <args>` as a process of its own: it outlives this tick, so the next ticks still check
+    the router, give the control loop its turn and move the other projects while the executors work (30.11: a
+    run that held the tick for hours froze all of that)."""
+    python = conf.VENV_PYTHON if os.path.exists(conf.VENV_PYTHON) else sys.executable
+    env = dict(os.environ, PYTHONPATH=code_root, JC_HOME=conf.HOME, PYTHONIOENCODING="utf-8")
+    p = subprocess.Popen([python, "-m", "jarvis_code", *args], cwd=code_root, env=env, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=0x00000008 | 0x00000200 | conf.NO_WINDOW)   # detached, own group, no window
+    return p.pid
+
+
+def _runs_path() -> str:
+    return os.path.join(conf.PROFILE, "autopilot-runs.json")
+
+
+def _runs() -> dict:
+    try:
+        with open(_runs_path(), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def run_project(name: str, pc: dict, spawner=spawn) -> str:
+    """Start the project's run and return; which code runs it: the live one, unless the last run of the live code
+    crashed (a traceback in its part of the log) — then the stable one, and the other way round."""
     log_file = os.path.join(conf.PROFILE, "logs", f"{name}.log")
-    log(f"{name}: работа ({open_tasks(name)} открытых задач)")
-    rc, out = jc(["run", name, "--log", log_file], pc, caller, log_file)
-    log(f"{name}: работа закончена, код {rc}" + (f": {out.strip()[-300:]}" if rc and out.strip() else ""))
+    live, runs = live_root(pc), _runs()
+    root, last = live, runs.get(name) or {}
+    if last and CRASH in _log_tail(log_file, int(last.get("offset", 0))):
+        crashed = last.get("root", live)
+        root = conf.ROOT if os.path.normcase(crashed) == os.path.normcase(live) else live
+        log(f"{name}: прошлая работа ({crashed}) упала — теперь {root}")
+    offset = _size(log_file)
+    pid = spawner(["run", name, "--log", log_file], root)
+    runs[name] = {"root": root, "offset": offset, "pid": pid, "at": conf.now()}
+    with open(_runs_path(), "w", encoding="utf-8") as f:
+        json.dump(runs, f, ensure_ascii=False, indent=1)
+    log(f"{name}: работа запущена ({open_tasks(name)} открытых задач, процесс {pid}, код {root})")
+    return root
 
 
 def plan_request(name: str, pc: dict, path: str, caller=call) -> bool:
@@ -234,9 +330,9 @@ def control(name: str, pc: dict, caller, done: list) -> bool:
     return True                            # the loop owns the backlog: goals come from it
 
 
-def tick(caller=call, is_online=online, router=None) -> list:
+def tick(caller=call, is_online=online, router=None, spawner=None) -> list:
     """One pass over the projects; returns what was done, for the log and the tests."""
-    router = router or ensure_router
+    router, spawner = router or ensure_router, spawner or spawn
     done = []
     projects = (config().get("projects") or {})
     if not projects:
@@ -246,6 +342,10 @@ def tick(caller=call, is_online=online, router=None) -> list:
         return ["offline"]
     if router() == "started":
         done.append("router_started")
+    try:
+        network_tick(projects, spawner, done)
+    except Exception as ex:                                 # noqa: BLE001 — the network must not stop the queue
+        log(f"JARVIS Network: сбой захода: {type(ex).__name__}: {str(ex)[:300]}")
     for name, pc in projects.items():
         controlled = control(name, pc, caller, done)
         pid = busy(name)
@@ -261,7 +361,7 @@ def tick(caller=call, is_online=online, router=None) -> list:
                 done.append(f"{name}:plan_failed")
                 continue
             done.append(f"{name}:planned")
-        run_project(name, pc, caller)
+        run_project(name, pc, spawner)
         done.append(f"{name}:run")
     return done
 

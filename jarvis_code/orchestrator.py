@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sys
 
 from . import conf, db, gates, gitops, packet, planner, procs, project, review, runner
 
@@ -17,13 +19,13 @@ DONE = ("accepted", "needs_owner", "waiting_quota", "cancelled")
 NOT_BUDGET = ("interrupted", "quota")
 
 
-class Locked(RuntimeError):
-    pass
+Locked = gitops.Locked
 
 
-def lock(name: str) -> str:
+def lock(name: str, slot: str = "") -> str:
+    """The run's lock: one per project, and one more per network slot ("<project>@<worker>.lock")."""
     os.makedirs(conf.LOCK_DIR, exist_ok=True)
-    path = os.path.join(conf.LOCK_DIR, f"{name}.lock")
+    path = os.path.join(conf.LOCK_DIR, f"{name}@{slot}.lock" if slot else f"{name}.lock")
     for _ in range(3):
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -73,17 +75,25 @@ def effective(cfg: dict, task: dict) -> dict:
     return out
 
 
+def _alive(pid) -> bool:
+    return bool(pid) and (int(pid) == os.getpid() or procs.pid_alive(int(pid)))
+
+
 def recover(con, prow, e: dict | None = None, log=print) -> list:
+    """After a crash. Other runs of the project (network slots) may be alive: only attempts and tasks of dead
+    processes are touched."""
     notes = []
-    integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"], project.wt_root(prow["name"]))
-    merged = gitops.merged_keys(integ)
-    synced = gitops.sync_with_base(integ, prow["base"])
+    with gitops.integ_lock(prow["name"]):
+        integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"],
+                                          project.wt_root(prow["name"]))
+        merged = gitops.merged_keys(integ)
+        synced = gitops.sync_with_base(integ, prow["base"])
     if synced:
         db.event(con, "synced", prow["id"], commit=synced, base=prow["base"])
         notes.append(f"ветка интеграции обновлена из {prow['base']}")
     for t in db.tasks(con, prow["id"]):
         for a in db.attempts(con, t["id"]):
-            if a["finished"]:
+            if a["finished"] or (_alive(a["pid"]) and a["pid"] != os.getpid()):
                 continue
             if a["session"] and e:
                 runner.interrupt(a["session"], e)
@@ -92,10 +102,11 @@ def recover(con, prow, e: dict | None = None, log=print) -> list:
             db.event(con, "interrupted", prow["id"], t["id"], a["id"], n=a["n"])
             notes.append(f"{t['key']}: попытка {a['n']} прервана сбоем")
         t = db.task_row(con, t["id"])
+        held = _alive(t["claim_pid"]) and t["claim_pid"] != os.getpid()        # another live slot works on it
         if t["key"] in merged and t["state"] != "accepted":
             db.set_state(con, t["id"], "accepted", "слияние было до сбоя — отметка восстановлена по истории git")
             notes.append(f"{t['key']}: принята (найдено слияние)")
-        elif t["state"] in db.ACTIVE:
+        elif t["state"] in db.ACTIVE and not held:
             db.set_state(con, t["id"], "ready", "прервано сбоем, продолжаю")
         elif t["state"] == "waiting_quota":
             db.set_state(con, t["id"], "ready", "новый запуск: квоты могли вернуться")
@@ -104,16 +115,36 @@ def recover(con, prow, e: dict | None = None, log=print) -> list:
     return notes
 
 
+def _overlap(a: list, b: list) -> bool:
+    return any(gates.matches(x, b) or gates.matches(y, [x]) for x in a for y in b)
+
+
 def next_task(con, prow, only: str | None = None):
+    """The next task this run may take, claimed atomically: other runs of the project (JARVIS Network slots) do
+    not get it. Independent only: its dependencies are accepted, and it shares no files with a task another live
+    run holds."""
     rows = db.tasks(con, prow["id"])
     state = {r["key"]: r["state"] for r in rows}
+    held_files = []
+    for r in rows:
+        if r["claim_pid"] and r["claim_pid"] != os.getpid() and _alive(r["claim_pid"]) and r["state"] not in DONE:
+            held_files += db.loads(r["files"], []) or []
     for r in rows:
         if r["state"] not in ("ready", "rework"):
             continue
         if only and r["key"] != only:
             continue
-        if all(state.get(d) == "accepted" for d in db.loads(r["depends"], []) or []):
-            return r
+        if r["claim_pid"] and r["claim_pid"] != os.getpid() and _alive(r["claim_pid"]):
+            continue
+        if not all(state.get(d) == "accepted" for d in db.loads(r["depends"], []) or []):
+            continue
+        if held_files and _overlap(db.loads(r["files"], []) or [], held_files):
+            continue
+        cur = con.execute("update task set claim_pid=?, updated=? where id=? and state in ('ready','rework') and "
+                          "(claim_pid=0 or claim_pid=? or claim_pid=?)",
+                          (os.getpid(), conf.now(), r["id"], r["claim_pid"], os.getpid()))
+        if cur.rowcount == 1:
+            return db.task_row(con, r["id"])
     return None
 
 
@@ -186,6 +217,10 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
     executor = executor or runner.execute
     task = task_dict(t)
     cfg = effective(cfg, task)
+    device_models = getattr(executor, "models", None)     # a JARVIS Network worker runs only what it has
+    if callable(device_models) and getattr(executor, "worker", ""):
+        have = device_models()
+        cfg["models"] = [m for m in cfg["models"] if m in have] or cfg["models"]
     hist = [dict(a) for a in db.finished_attempts(con, t["id"])]
     n = len(db.attempts(con, t["id"])) + 1
     model = choose_model(cfg["models"], hist, task["per_model"])
@@ -194,14 +229,17 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
         return "stuck"
     branch = f"jc/{task['key']}-{n}"
     wt = os.path.join(project.wt_root(prow["name"]), f"{task['key']}-{n}")
-    integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"], project.wt_root(prow["name"]))
-    base = gitops.new_worktree(prow["path"], prow["integration"], wt, branch)
-    cur = con.execute("insert into attempt(task_id, n, model, branch, worktree, base_commit, started) values (?,?,?,?,?,?,?)",
-                      (t["id"], n, model, branch, wt, base, conf.now()))
+    with gitops.integ_lock(prow["name"], wait=1800):      # other slots may be merging right now
+        integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"],
+                                          project.wt_root(prow["name"]))
+        base = gitops.new_worktree(prow["path"], prow["integration"], wt, branch)
+    worker = getattr(executor, "worker", "")              # a JARVIS Network device, or '' for this computer
+    cur = con.execute("insert into attempt(task_id, n, model, branch, worktree, base_commit, started, pid, worker) "
+                      "values (?,?,?,?,?,?,?,?,?)", (t["id"], n, model, branch, wt, base, conf.now(), os.getpid(), worker))
     aid = cur.lastrowid
     db.set_state(con, t["id"], "running", f"попытка {n}, {model}")
-    db.event(con, "attempt", prow["id"], t["id"], aid, n=n, model=model, branch=branch)
-    log(f"{task['key']}: попытка {n}, исполнитель {model}")
+    db.event(con, "attempt", prow["id"], t["id"], aid, n=n, model=model, branch=branch, worker=worker)
+    log(f"{task['key']}: попытка {n}, исполнитель {model}" + (f" на {worker}" if worker else ""))
     # get the brain ready: Modal is woken under its budget guard, a local model must be loaded in the router
     prep = preparer if preparer is not None else (runner.prepare if executor is runner.execute else None)
     wake = 0.0
@@ -240,7 +278,9 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
     ch = gitops.changes(wt, base)
     report = res.get("text") or ""
     secs = float(res.get("secs") or 0)
-    if res.get("error") and not ch["files"]:
+    # a provider that went away mid-work (quota, the router down) leaves half a change: it is not judged, the task
+    # waits and the attempt does not count
+    if res.get("error") and (not ch["files"] or res.get("quota")):
         outcome = "quota" if res.get("quota") else "executor_error"
         fb = f"Исполнитель {model} не отработал: {res['error'][:500]}"
         _finish(con, aid, outcome, outcome, {}, fb, report, int(res.get("tokens") or 0), secs)
@@ -307,8 +347,16 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
             log(f"{task['key']}: второе мнение {rv['model']} — принять"
                 + (f"; риски: {'; '.join(rv['risks'])[:200]}" if rv["risks"] else ""))
 
-    integ_before = gitops.head(integ)
-    ok, merged = gitops.merge(integ, branch, f"jc: принято {task['key']} (попытка {n}, {model})")
+    p_after, tail_after = [], ""
+    # merge, the check after it and the revert are one step for the other slots (JARVIS Network)
+    with gitops.integ_lock(prow["name"], wait=1800):
+        integ_before = gitops.head(integ)
+        ok, merged = gitops.merge(integ, branch, f"jc: принято {task['key']} (попытка {n}, {model})")
+        if ok and integ_before != base:
+            # the integration branch moved during the attempt: the merged whole must pass the tests too (§8, откат)
+            p_after, tail_after = gates.g2(task, cfg, integ, pending=pending)
+            if p_after:
+                gitops.revert_last_merge(integ, f"jc: откат {task['key']}: после слияния не прошли тесты")
     if not ok:
         fb = "Слияние с веткой интеграции не удалось:\n" + merged
         _finish(con, aid, "conflict", "conflict", info, fb, report, int(res.get("tokens") or 0), secs)
@@ -316,10 +364,7 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
         _after_failure(con, prow, db.task_row(con, t["id"]), cfg["models"], "конфликт слияния")
         return "conflict"
     if integ_before != base:
-        # the integration branch moved during the attempt: the merged whole must pass the tests too (RFC §8, откат)
-        p_after, tail_after = gates.g2(task, cfg, integ, pending=pending)
         if p_after:
-            gitops.revert_last_merge(integ, f"jc: откат {task['key']}: после слияния не прошли тесты")
             fb = packet.feedback(["после слияния с другими задачами " + p for p in p_after], tail_after)
             _finish(con, aid, "reverted", gates.signature(p_after, tail_after), info, fb, report,
                     int(res.get("tokens") or 0), secs)
@@ -337,15 +382,21 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
 
 
 def run(con, name: str, executor=None, only: str | None = None, max_tasks: int | None = None, log=print,
-        reviewer=None, planner_asker=None, red_check=None, preparer=None) -> dict:
+        reviewer=None, planner_asker=None, red_check=None, preparer=None, worker: str = "") -> dict:
+    """Lead the project's tasks. With `worker` this run is a JARVIS Network slot: its attempts are executed by
+    that device (network.remote), its own lock lets it work next to the other runs of the project, and it stops
+    when the device goes away."""
     prow = db.project(con, name)
     if not prow:
         raise ValueError(f"нет проекта {name}")
     cfg = conf.load_project_config(prow["path"], prow["name"])
-    lk = lock(name)
+    lk = lock(name, worker)
     try:
         e = None
-        if executor is None:
+        if worker:
+            from . import network
+            executor = executor or network.remote(worker)
+        elif executor is None:
             e = runner.env(cfg["models"][0])
             log("сервер OpenCode: " + runner.ensure_service(e))
         recover(con, prow, e, log)
@@ -355,6 +406,9 @@ def run(con, name: str, executor=None, only: str | None = None, max_tasks: int |
             if prow["paused"]:
                 log("проект на паузе")
                 break
+            if worker and not network.available(worker):
+                log(f"воркер {worker} не на связи или на паузе — слот закрыт")
+                break
             t = next_task(con, prow, only)
             if not t:
                 break
@@ -363,6 +417,9 @@ def run(con, name: str, executor=None, only: str | None = None, max_tasks: int |
                 t = db.task_row(con, t["id"])
                 if t["state"] in DONE or db.project(con, name)["paused"]:
                     break
+                if worker and not network.available(worker):
+                    break
+            con.execute("update task set claim_pid=0 where id=? and claim_pid=?", (t["id"], os.getpid()))
             if t["state"] == "accepted" and cfg["merge"] == "auto":
                 promote(con, prow, cfg, log)
             if (t["state"] == "needs_owner" and cfg.get("replan", True) and not t["parent"]
@@ -380,23 +437,68 @@ def run(con, name: str, executor=None, only: str | None = None, max_tasks: int |
             log(f"все задачи приняты; в {prow['base']} — по вашему слову: jarvis-code accept {name}")
         return summary
     finally:
+        con.execute("update task set claim_pid=0 where claim_pid=?", (os.getpid(),))
         unlock(lk)
 
 
-def promote(con, prow, cfg: dict, log=print) -> str:
+SMOKE = ("import jarvis_code.__main__, jarvis_code.orchestrator, jarvis_code.planner, jarvis_code.control, "
+         "jarvis_code.autopilot, jarvis_code.navigator")
+
+
+def smoke(path: str, name: str) -> str:
+    """A project that is JARVIS Code itself runs from its checkout: after a promotion the new code must start —
+    import every module and run `status` against the real database. "" — it works (or this is not JARVIS Code)."""
+    if not os.path.isfile(os.path.join(path, "jarvis_code", "__main__.py")):
+        return ""
+    python = conf.VENV_PYTHON if os.path.exists(conf.VENV_PYTHON) else sys.executable
+    env = dict(os.environ, PYTHONPATH=path, JC_HOME=conf.HOME, PYTHONIOENCODING="utf-8")
+    for argv in ([python, "-c", SMOKE], [python, "-m", "jarvis_code", "status", name]):
+        rc, out = procs.run(argv, cwd=path, timeout=180, env=env)
+        if rc != 0:
+            return f"{' '.join(argv[1:3])}: код {rc}: {out.strip()[-600:]}"
+    return ""
+
+
+def promote(con, prow, cfg: dict, log=print, check=smoke) -> str:
     """The "auto" mode: every accepted task goes into the base branch at once, so the next run already works with
     it — this is how the live JARVIS Code (C:\\work\\jc-self) improves itself. A task the executors could not do
     (needs_owner, a split parent) was never merged and does not hold back the rest. The base moved on its own —
-    git refuses the fast-forward; the next run brings the base into the integration branch and tries again."""
-    try:
-        commit = gitops.accept_to_main(prow["path"], prow["base"], prow["integration"],
-                                       shared=not cfg.get("guard_owner_checkout", True))
-    except gitops.GitError as ex:
-        log(f"режим «сама»: {prow['base']} пока не обновлена — {str(ex)[:300]}")
-        return ""
-    db.event(con, "main", prow["id"], commit=commit, mode="auto")
-    log(f"режим «сама»: {prow['base']} обновлена до {commit[:8]}")
-    return commit
+    git refuses the fast-forward; the next run brings the base into the integration branch and tries again.
+
+    Rollback: the new code of JARVIS Code that does not start (check) puts the base back where it was, reverts the
+    promoted task merges on the integration branch and gives those tasks to the review with the reason."""
+    with gitops.integ_lock(prow["name"], wait=1800):     # slots promote one after another
+        prev = gitops.head(prow["path"])
+        try:
+            commit = gitops.accept_to_main(prow["path"], prow["base"], prow["integration"],
+                                           shared=not cfg.get("guard_owner_checkout", True))
+        except gitops.GitError as ex:
+            log(f"режим «сама»: {prow['base']} пока не обновлена — {str(ex)[:300]}")
+            return ""
+        problem = check(prow["path"], prow["name"]) if commit != prev else ""
+        if not problem:
+            db.event(con, "main", prow["id"], commit=commit, prev=prev, mode="auto", check="ok")
+            log(f"режим «сама»: {prow['base']} обновлена {prev[:8]} → {commit[:8]}, новый код запускается")
+            return commit
+        gitops.git(["reset", "--hard", prev], prow["path"])
+        integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"],
+                                          project.wt_root(prow["name"]))
+        keys = []
+        for line in gitops.git(["log", "--first-parent", "--format=%H %s", f"{prev}..{commit}"], integ).splitlines():
+            sha, _, subject = line.partition(" ")
+            m = re.match(r"jc: принято ([^\s:]+)", subject)
+            if m:
+                gitops.git(["revert", "--no-edit", "-m", "1", sha], integ)
+                gitops.git(["commit", "--amend", "-q", "-m", f"jc: откат {m.group(1)}: новый код не запустился"],
+                           integ)
+                keys.append(m.group(1))
+    for r in db.tasks(con, prow["id"]):
+        if r["key"] in keys:
+            db.set_state(con, r["id"], "needs_owner", f"откат: после принятия новый код не запустился — {problem[:300]}")
+    db.event(con, "rollback", prow["id"], commit=commit, prev=prev, tasks=keys, problem=problem[:1000])
+    log(f"режим «сама»: новый код {commit[:8]} не запустился — {prow['base']} возвращена на {prev[:8]}, "
+        f"откачены {', '.join(keys) or 'нет задач'}: {problem[:200]}")
+    return ""
 
 
 def summarize(con, prow) -> dict:

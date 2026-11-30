@@ -276,8 +276,8 @@ def _consult(st: dict, message: str, wt: str, asker, e, nav, now: float, topic: 
 
 
 def _busy(name: str) -> bool:
-    from . import autopilot                                # the same lock rule as the autopilot
-    return bool(autopilot.busy(name))
+    from . import autopilot                                # the same lock rule as the autopilot, network slots too
+    return bool(autopilot.busy_any(name))
 
 
 def _kaizen(st: dict, cfg: dict, lesson: dict) -> str:
@@ -475,7 +475,10 @@ def tick(name: str, asker=None, nav=None, now_fn=time.time, con=None) -> str:
         if not prow:
             raise ValueError(f"нет проекта {name}")
         cfg = conf.load_project_config(prow["path"], prow["name"])
+        fresh_state = not os.path.exists(state_path(name))
         st = load(name)
+        if fresh_state and cfg.get("leaders"):           # the project's first ranking; later the leader owns it
+            st["leaders"] = list(dict.fromkeys([str(m) for m in cfg["leaders"]] + DEFAULT_LEADERS))
         asker = asker or planner.ask
         nav = nav or (lambda text, thread, timeout: navigator.ask(text, thread, timeout))
         e = None

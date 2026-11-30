@@ -6,11 +6,13 @@ integration branch through its own worktree.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
 import stat
 import subprocess
+import time
 
 from . import conf
 
@@ -21,6 +23,53 @@ EXCLUDES = (".jc/", "__pycache__/", ".pytest_cache/", "*.pyc")
 
 class GitError(RuntimeError):
     pass
+
+
+class Locked(RuntimeError):
+    """The project (or its integration branch) is held by another live process. orchestrator.Locked is this class."""
+
+
+INTEG_WAIT = 120
+
+
+@contextlib.contextmanager
+def integ_lock(name: str, wait: int | None = None):
+    """A short lock on the working copy of the integration branch (<LOCK_DIR>/<project>.integ.lock): several runs
+    of one project (JARVIS Network slots), the planner and approve touch it — reset, clean, merge, revert, commit.
+    Held only for those operations, never while a model works. A live holder — wait up to 120 s, then Locked; the
+    lock of a dead process is taken over."""
+    from . import procs
+    os.makedirs(conf.LOCK_DIR, exist_ok=True)
+    path = os.path.join(conf.LOCK_DIR, f"{name}.integ.lock")
+    end = time.monotonic() + (INTEG_WAIT if wait is None else wait)
+    while True:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            break
+        except FileExistsError:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    pid = int(f.read().strip() or 0)
+            except (OSError, ValueError):
+                pid = 0
+            if not pid or not procs.pid_alive(pid):
+                try:
+                    os.remove(path)                       # its holder is dead
+                except OSError:
+                    pass
+                continue
+            if time.monotonic() >= end:
+                raise Locked(f"ветку интеграции {name} держит процесс {pid}")
+            time.sleep(0.5)
+    try:
+        yield path
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def git_raw(args, cwd: str, check: bool = True, timeout: int = 180) -> bytes:
@@ -254,7 +303,9 @@ def merged_keys(integ_wt: str) -> set:
     """Task keys accepted on the integration branch, read from the merge messages ("jc: принято <key>")."""
     keys = set()
     for line in git(["log", "--reverse", "--format=%s"], integ_wt, check=False).splitlines():
-        m = re.match(r"jc: (принято|откат) (\S+)", line)
+        # a key never has a colon (project.KEY_RE): "jc: откат add: после слияния…" is the key "add", not "add:" —
+        # before 30.11 the colon was taken in and a reverted task still counted as merged after a crash
+        m = re.match(r"jc: (принято|откат) ([^\s:]+)", line)
         if m:
             (keys.add if m.group(1) == "принято" else keys.discard)(m.group(2))
     return keys
