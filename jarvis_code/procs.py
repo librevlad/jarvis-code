@@ -62,7 +62,9 @@ def _job_handle():
 
 def popen(argv, **kw) -> subprocess.Popen:
     """Popen whose process (and its children) end when the orchestrator ends, however it ends."""
-    kw.setdefault("creationflags", 0x08000000 if os.name == "nt" else 0)
+    # a JARVIS Network worker runs its executors below normal priority: the device owner's own work comes first
+    low = 0x00004000 if os.environ.get("JC_LOW_PRIORITY") else 0
+    kw.setdefault("creationflags", (0x08000000 | low) if os.name == "nt" else 0)
     p = subprocess.Popen(argv, **kw)
     job = _job_handle()
     if job:

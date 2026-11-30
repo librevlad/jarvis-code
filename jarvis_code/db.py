@@ -99,6 +99,10 @@ MIGRATIONS = [
     ("task", "replans", "integer not null default 0"),        # how many times the planner split this task
     ("task", "parent", "text not null default ''"),           # the task this one was split from
     ("task", "models", "text not null default '[]'"),         # the task's own brains, instead of the project's
+    # JARVIS Network: several runs (slots) of one project at once — who holds a task, who made an attempt
+    ("task", "claim_pid", "integer not null default 0"),      # the run (process) that holds the task now
+    ("attempt", "pid", "integer not null default 0"),         # the run that made the attempt: recovery spares live ones
+    ("attempt", "worker", "text not null default ''"),        # the worker device that executed it ('' — this one)
 ]
 
 
