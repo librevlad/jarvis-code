@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import os
 
-from . import conf, db, gates, gitops, packet, procs, project, review, runner
+from . import conf, db, gates, gitops, packet, planner, procs, project, review, runner
 
 DONE = ("accepted", "needs_owner", "waiting_quota", "cancelled")
 NOT_BUDGET = ("interrupted", "quota")
@@ -56,7 +56,21 @@ def task_dict(row) -> dict:
     d = dict(row)
     for k in ("accept", "files", "depends"):
         d[k] = db.loads(d.get(k), []) or []
+    d["limits"] = db.loads(d.get("limits"), {}) or {}
+    d["models"] = conf.resolve_models(db.loads(d.get("models"), []) or [])
     return d
+
+
+def effective(cfg: dict, task: dict) -> dict:
+    """The project's settings with the task's own contract on top: its frame, its own brains (instead of the
+    project's list, so the owner's choice is not silently replaced), and a critical task always gets a second
+    opinion."""
+    out = dict(cfg)
+    out["limits"] = {**(cfg.get("limits") or {}), **(task.get("limits") or {})}
+    out["models"] = task.get("models") or conf.resolve_models(cfg.get("models") or conf.DEFAULT_MODELS)
+    if task.get("critical"):
+        out["review"] = "required"
+    return out
 
 
 def recover(con, prow, e: dict | None = None, log=print) -> list:
@@ -103,26 +117,35 @@ def next_task(con, prow, only: str | None = None):
     return None
 
 
-def choose_model(models: list, hist: list) -> str:
-    """The ladder (RFC §9) over the project's model list."""
-    if not hist:
-        return models[0]
-    last = hist[-1]
+def choose_model(models: list, hist: list, per_model: int = conf.DEFAULT_PER_MODEL) -> str | None:
+    """The ladder (RFC §9) over the project's model list. A model spends at most `per_model` counted attempts on
+    one task; a technical failure or the same failure twice moves on at once. None: every model has spent its
+    share — the task needs a new plan or the owner."""
+    spent = {}
+    for h in hist:
+        if h["outcome"] not in NOT_BUDGET:
+            spent[h["model"]] = spent.get(h["model"], 0) + 1
+
+    def fresh(m):
+        return spent.get(m, 0) < per_model
 
     def after(m):
         i = models.index(m) if m in models else -1
-        return models[(i + 1) % len(models)]
+        for k in range(1, len(models) + 1):
+            cand = models[(i + k) % len(models)]
+            if fresh(cand) and (cand != m or len(models) == 1):
+                return cand
+        return None
 
+    if not hist:
+        return models[0] if fresh(models[0]) else after(models[0])
+    last = hist[-1]
     if last["outcome"] in ("executor_error", "quota"):
         return after(last["model"])
-    if len(hist) >= 2 and last["signature"] and last["signature"] == hist[-2]["signature"]:
-        return after(last["model"])
-    same = 0
-    for h in reversed(hist):
-        if h["model"] != last["model"]:
-            break
-        same += 1
-    return after(last["model"]) if same >= 2 else last["model"]
+    if (len(hist) >= 2 and last["signature"] and hist[-2]["model"] == last["model"]
+            and last["signature"] == hist[-2]["signature"]):
+        return after(last["model"])                       # this model is stuck on the same failure
+    return last["model"] if fresh(last["model"]) else after(last["model"])
 
 
 def pending_tests(con, prow, current_key: str) -> list:
@@ -145,23 +168,30 @@ def _after_failure(con, prow, t, models: list, why: str) -> None:
     fin = db.finished_attempts(con, t["id"])
     used = [a for a in fin if a["outcome"] not in NOT_BUDGET]
     recent = fin[-len(models):]
+    exhausted = choose_model(models, [dict(a) for a in fin], t["per_model"]) is None
     if (len(recent) == len(models) and all(a["outcome"] == "quota" for a in recent)
             and {a["model"] for a in recent} >= set(models)):
         db.set_state(con, t["id"], "waiting_quota", "у всех моделей кончились квоты или они недоступны")
         db.event(con, "waiting_quota", prow["id"], t["id"])
-    elif len(used) >= t["budget"]:
-        db.set_state(con, t["id"], "needs_owner", f"после {len(used)} попыток: {why}"[:400])
+    elif len(used) >= t["budget"] or exhausted:
+        reason = f"после {len(used)} попыток" + (" (все модели исчерпали свою долю)" if exhausted else "")
+        db.set_state(con, t["id"], "needs_owner", f"{reason}: {why}"[:400])
         db.event(con, "needs_owner", prow["id"], t["id"], why=why[:1000])
     else:
         db.set_state(con, t["id"], "rework", why[:400])
 
 
-def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=print, reviewer=None) -> str:
+def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=print, reviewer=None,
+            preparer=None) -> str:
     executor = executor or runner.execute
     task = task_dict(t)
+    cfg = effective(cfg, task)
     hist = [dict(a) for a in db.finished_attempts(con, t["id"])]
     n = len(db.attempts(con, t["id"])) + 1
-    model = choose_model(cfg["models"], hist)
+    model = choose_model(cfg["models"], hist, task["per_model"])
+    if model is None:
+        db.set_state(con, t["id"], "needs_owner", "все модели исчерпали свою долю попыток")
+        return "stuck"
     branch = f"jc/{task['key']}-{n}"
     wt = os.path.join(project.wt_root(prow["name"]), f"{task['key']}-{n}")
     integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"], project.wt_root(prow["name"]))
@@ -172,6 +202,21 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
     db.set_state(con, t["id"], "running", f"попытка {n}, {model}")
     db.event(con, "attempt", prow["id"], t["id"], aid, n=n, model=model, branch=branch)
     log(f"{task['key']}: попытка {n}, исполнитель {model}")
+    # get the brain ready: Modal is woken under its budget guard, a local model must be loaded in the router
+    prep = preparer if preparer is not None else (runner.prepare if executor is runner.execute else None)
+    wake = 0.0
+    if prep:
+        pr = prep(model, e, con)
+        wake = float(pr.get("wake") or 0)
+        if model.startswith("modal/") and wake:
+            db.event(con, "modal", prow["id"], t["id"], aid, secs=0, wake=wake)
+        if not pr["ok"]:
+            fb = f"Мозг {model} не готов: {pr['error']}"
+            _finish(con, aid, "quota" if pr.get("quota") else "executor_error", "brain", {}, fb, "", 0, 0.0)
+            gitops.remove_worktree(prow["path"], wt)
+            log(f"{task['key']}: {fb}")
+            _after_failure(con, prow, db.task_row(con, t["id"]), cfg["models"], fb)
+            return "quota"
     os.makedirs(os.path.join(wt, ".jc"), exist_ok=True)
     with open(os.path.join(wt, ".jc", "TASK.md"), "w", encoding="utf-8", newline="\n") as f:
         f.write(packet.build(task, cfg, wt, hist))
@@ -184,6 +229,8 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
     res = executor(wt, packet.message(task), model, f"jc {prow['name']}/{task['key']} #{n}",
                    int(cfg["timeouts"].get("executor", 1200)), on_session=on_session, e=e)
     owner_after = gitops.porcelain(prow["path"]) if guard else ""
+    if model.startswith("modal/"):                  # GPU time for the month's budget guard
+        db.event(con, "modal", prow["id"], t["id"], aid, secs=float(res.get("secs") or 0), wake=0)
     db.event(con, "executor", prow["id"], t["id"], aid, secs=res.get("secs"), tokens=res.get("tokens"),
              tools=len(res.get("tools") or []), error=(res.get("error") or "")[:500], quota=bool(res.get("quota")))
     gitops.commit_all(wt, f"jc: {task['key']} попытка {n} ({model})")
@@ -287,7 +334,7 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
 
 
 def run(con, name: str, executor=None, only: str | None = None, max_tasks: int | None = None, log=print,
-        reviewer=None) -> dict:
+        reviewer=None, planner_asker=None, red_check=None, preparer=None) -> dict:
     prow = db.project(con, name)
     if not prow:
         raise ValueError(f"нет проекта {name}")
@@ -309,10 +356,17 @@ def run(con, name: str, executor=None, only: str | None = None, max_tasks: int |
             if not t:
                 break
             while True:
-                attempt(con, prow, cfg, t, executor, e, log, reviewer)
+                attempt(con, prow, cfg, t, executor, e, log, reviewer, preparer)
                 t = db.task_row(con, t["id"])
                 if t["state"] in DONE or db.project(con, name)["paused"]:
                     break
+            if (t["state"] == "needs_owner" and cfg.get("replan", True) and not t["parent"]
+                    and not t["replans"]):
+                # the missing rung of the ladder: a task that every executor failed is re-planned smaller once
+                try:
+                    planner.split(con, prow, task_dict(t), cfg, asker=planner_asker, red_check=red_check, log=log)
+                except planner.PlanError as ex:
+                    log(f"{t['key']}: перепланировать не вышло — ждёт владельца ({str(ex)[:200]})")
             done += 1
             if max_tasks and done >= max_tasks:
                 break

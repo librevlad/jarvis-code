@@ -93,22 +93,30 @@ def init_existing(con, name: str, path: str, test: str | None = None, shared: bo
 
 
 def add_task(con, project_row, key: str, title: str, goal: str, files=(), accept=(), depends=(),
-             budget: int = 3, allow_deps: bool = False) -> int:
+             budget: int | None = None, allow_deps: bool = False, per_model: int | None = None,
+             limits: dict | None = None, critical: bool = False, parent: str = "", models=None) -> int:
     if not KEY_RE.match(key):
         raise ValueError(f"ключ задачи «{key}»: латиница, цифры, - _ .")
     known = {r["key"] for r in db.tasks(con, project_row["id"])}
+    if key in known:
+        raise ValueError(f"задача {key} уже есть")
     missing = [d for d in depends if d not in known and d != key]
     if missing:
         raise ValueError(f"задача {key} зависит от неизвестных: {', '.join(missing)}")
     if key in depends:
         raise ValueError(f"задача {key} зависит сама от себя")
+    limits = {k: int(v) for k, v in (limits or {}).items() if k in ("files", "lines") and int(v) > 0}
     stamp = conf.now()
+    models = conf.resolve_models(models or [])
     cur = con.execute(
-        "insert into task(project_id, key, title, goal, accept, files, depends, allow_deps, budget, state, created, updated) "
-        "values (?,?,?,?,?,?,?,?,?,?,?,?)",
+        "insert into task(project_id, key, title, goal, accept, files, depends, allow_deps, budget, per_model, limits, "
+        "critical, parent, models, state, created, updated) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (project_row["id"], key, title, goal, json.dumps(list(accept)), json.dumps(list(files)),
-         json.dumps(list(depends)), int(bool(allow_deps)), int(budget), "ready", stamp, stamp))
-    db.event(con, "task", project_row["id"], cur.lastrowid, key=key, title=title)
+         json.dumps(list(depends)), int(bool(allow_deps)), int(budget or conf.DEFAULT_BUDGET),
+         int(per_model or conf.DEFAULT_PER_MODEL), json.dumps(limits), int(bool(critical)), parent,
+         json.dumps(models), "ready", stamp, stamp))
+    db.event(con, "task", project_row["id"], cur.lastrowid, key=key, title=title, critical=bool(critical),
+             models=models)
     return cur.lastrowid
 
 
@@ -141,8 +149,21 @@ def import_plan(con, project_row, plan: dict) -> list:
     for t in order:
         ids.append(add_task(con, project_row, t["key"], t.get("title") or t["key"], t.get("goal") or "",
                             t.get("files") or [], t.get("accept") or [], t.get("depends") or [],
-                            int(t.get("budget") or 3), bool(t.get("allow_deps"))))
+                            t.get("budget"), bool(t.get("allow_deps")), t.get("per_model"),
+                            t.get("limits"), bool(t.get("critical")), t.get("parent") or "", t.get("models")))
     return ids
+
+
+def set_brain(con, project_row, keys, models) -> list:
+    """The owner's choice of brain for tasks that are not done yet ("*" — all of them)."""
+    models = conf.resolve_models(models)
+    changed = []
+    for r in db.tasks(con, project_row["id"]):
+        if (keys == "*" or r["key"] in keys) and r["state"] not in ("accepted", "cancelled"):
+            con.execute("update task set models=? where id=?", (json.dumps(models), r["id"]))
+            db.event(con, "brain", project_row["id"], r["id"], models=models)
+            changed.append(r["key"])
+    return changed
 
 
 def _toposort(tasks: list) -> list:

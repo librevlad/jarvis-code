@@ -21,7 +21,40 @@ import os
 import subprocess
 import sys
 
-from . import conf, db, orchestrator, project, runner
+from . import conf, db, orchestrator, planner, project, runner
+
+
+CMD_SHIM = """@echo off
+rem jarvis-code: development on free models on top of OpenCode (C:\\work\\local-ai\\jarvis_code\\README.md).
+rem Bare `jarvis-code` opens the OpenCode window in the current folder; `jarvis-code --help` lists the commands.
+setlocal
+set "PYTHONPATH={root}"
+set "PYTHONIOENCODING=utf-8"
+"{python}" -m jarvis_code %*
+"""
+SH_SHIM = """#!/bin/sh
+# jarvis-code for Git Bash: the same command as jarvis-code.cmd (C:/work/local-ai/jarvis_code/README.md).
+PYTHONPATH='{root}' PYTHONIOENCODING=utf-8 exec '{python}' -m jarvis_code "$@"
+"""
+
+
+def install_commands(bin_dir: str | None = None) -> list:
+    """`jarvis-code` for PowerShell and cmd (.cmd) and for Git Bash (a shell script without extension), in
+    ~/.local/bin — the folder that already holds the owner's `opencode` command and is in his PATH."""
+    bin_dir = bin_dir or os.path.join(os.path.expanduser("~"), ".local", "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    python = os.path.join(conf.ROOT, "swarm", ".venv", "Scripts", "python.exe")
+    if not os.path.exists(python):
+        python = sys.executable
+    out = []
+    for name, text, nl in (("jarvis-code.cmd", CMD_SHIM.format(root=conf.ROOT, python=python), "\r\n"),
+                           ("jarvis-code", SH_SHIM.format(root=conf.ROOT.replace("\\", "/"),
+                                                          python=python.replace("\\", "/")), "\n")):
+        path = os.path.join(bin_dir, name)
+        with open(path, "w", encoding="utf-8", newline=nl) as f:
+            f.write(text)
+        out.append(path)
+    return out
 
 
 def _list(value: str | None) -> list:
@@ -51,19 +84,38 @@ def main(argv=None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="jarvis-code", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:                                     # bare `jarvis-code`: the window in this folder, like `claude`
+        argv = ["ui"]
     s = sub.add_parser("new")
     s.add_argument("name"); s.add_argument("idea"); s.add_argument("--path"); s.add_argument("--merge", default="owner")
     s = sub.add_parser("init")
     s.add_argument("name"); s.add_argument("--path", default=".")
     s.add_argument("--test", help="команда тестов проекта, например «python -m pytest icg/tests -q»")
     s.add_argument("--own", action="store_true", help="папку правит только JARVIS Code: следить, чтобы исполнитель её не трогал")
-    s = sub.add_parser("plan")
-    s.add_argument("name"); s.add_argument("--file", required=True)
+    brain_help = ("мозг задач: heretic (120B на Modal), abliterated (локальная Qwen3-Coder-30B), heretic-local, "
+                  "big-pickle, deepseek, smart или provider/model; несколько — через запятую, по порядку замен")
+    s = sub.add_parser("plan", help="черновик плана из просьбы словами, или готовый план из --file")
+    s.add_argument("name"); s.add_argument("request", nargs="?"); s.add_argument("--file")
+    s.add_argument("--brain", help=brain_help)
+    s = sub.add_parser("approve", help="утвердить черновик плана (последний или --id)")
+    s.add_argument("name"); s.add_argument("--id"); s.add_argument("--run", action="store_true")
+    s = sub.add_parser("do", help="просьба словами → план → (с --yes) утверждение и работа")
+    s.add_argument("name"); s.add_argument("request"); s.add_argument("--yes", action="store_true")
+    s.add_argument("--log"); s.add_argument("--brain", help=brain_help)
+    s = sub.add_parser("brain", help="сменить мозг задач, которые ещё не сделаны")
+    s.add_argument("name"); s.add_argument("tasks", help="ключи через запятую или * — все"); s.add_argument("models", help=brain_help)
+    s = sub.add_parser("plans")
+    s.add_argument("name")
     s = sub.add_parser("task")
     s.add_argument("name"); s.add_argument("key"); s.add_argument("--title", required=True)
     s.add_argument("--goal", required=True); s.add_argument("--files"); s.add_argument("--accept")
-    s.add_argument("--depends"); s.add_argument("--budget", type=int, default=3); s.add_argument("--allow-deps", action="store_true")
+    s.add_argument("--depends"); s.add_argument("--budget", type=int); s.add_argument("--allow-deps", action="store_true")
+    s.add_argument("--per-model", type=int, help="попыток одной модели на эту задачу (по умолчанию 2)")
+    s.add_argument("--max-files", type=int); s.add_argument("--max-lines", type=int)
+    s.add_argument("--critical", action="store_true", help="второе мнение обязательно")
+    s.add_argument("--models", help="мозг этой задачи: heretic, abliterated, big-pickle, … через запятую")
     s = sub.add_parser("run")
     s.add_argument("name"); s.add_argument("--task"); s.add_argument("--max", type=int); s.add_argument("--log")
     s = sub.add_parser("status")
@@ -75,9 +127,18 @@ def main(argv=None) -> int:
     sub.add_parser("stats")
     s = sub.add_parser("service")
     s.add_argument("action", choices=("start", "stop", "status", "pair"))
-    s = sub.add_parser("ui")
+    s = sub.add_parser("ui", help="окно OpenCode на сервере JARVIS Code в папке (по умолчанию — текущей)")
     s.add_argument("path", nargs="?", default=".")
+    s.add_argument("--brain", help="мозг окна: heretic, abliterated, big-pickle, … (по умолчанию Big Pickle)")
+    sub.add_parser("install", help="поставить команду jarvis-code для PowerShell, cmd и Git Bash")
     a = ap.parse_args(argv)
+    if not a.cmd:
+        ap.print_help()
+        return 0
+    if a.cmd == "install":
+        for path in install_commands():
+            print(f"команда: {path}")
+        return 0
 
     if a.cmd == "service":
         e = runner.env()
@@ -91,12 +152,24 @@ def main(argv=None) -> int:
             print(runner.service(a.action, e))
         return 0
     if a.cmd == "ui":
-        e = runner.env()
+        models = conf.resolve_models(a.brain or "") or [conf.DEFAULT_MODELS[0]]
+        model = models[0]
+        e = runner.env(model)
+        con = db.connect()
+        try:
+            ready = runner.prepare(model, e, con)        # Modal: budget guard and wake-up; local: is it loaded
+            if not ready["ok"]:
+                print(f"ошибка: мозг {model} не готов — {ready['error']}", file=sys.stderr)
+                return 1
+            if model.startswith("modal/"):
+                db.event(con, "modal", None, secs=0, wake=float(ready.get("wake") or 0), ui=True)
+        finally:
+            con.close()
         url = runner.ensure_service(e)
         path = os.path.abspath(a.path)
         e["PWD"] = path
-        print(f"OpenCode на сервере {url}, папка {path}", file=sys.stderr)
-        return subprocess.call([conf.OPENCODE, "--auto"], cwd=path, env=e)
+        print(f"OpenCode на сервере {url}, папка {path}, мозг {model}", file=sys.stderr)
+        return subprocess.call([conf.OPENCODE, "--auto", "-m", model], cwd=path, env=e)
 
     con = db.connect()
     try:
@@ -110,16 +183,60 @@ def main(argv=None) -> int:
             p = db.project(con, a.name)
             if not p:
                 raise ValueError(f"нет проекта {a.name}")
-            with open(a.file, encoding="utf-8-sig") as f:
-                plan = json.load(f)
-            ids = project.import_plan(con, p, plan)
-            print(f"задач добавлено: {len(ids)}")
+            if a.file:
+                with open(a.file, encoding="utf-8-sig") as f:
+                    plan = json.load(f)
+                ids = project.import_plan(con, p, plan)
+                print(f"задач добавлено: {len(ids)}")
+            elif a.request:
+                draft = planner.make(con, p, a.request, conf.load_project_config(p["path"], p["name"]),
+                                     brain=_list(a.brain))
+                print(planner.summary_md(draft))
+                print(f"\nчерновик {draft['id']}; утвердить: jarvis-code approve {a.name} [--run]")
+            else:
+                raise ValueError("нужна просьба словами или --file plan.json")
+        elif a.cmd == "approve":
+            p = db.project(con, a.name)
+            if not p:
+                raise ValueError(f"нет проекта {a.name}")
+            draft = planner.approve(con, p, a.id)
+            print(f"план {draft['id']} утверждён: задач {len(draft['plan']['tasks'])}")
+            if a.run:
+                summary = orchestrator.run(con, a.name)
+                print("итог: " + ", ".join(f"{k}: {len(v)}" for k, v in summary["by_state"].items()))
+        elif a.cmd == "do":
+            p = db.project(con, a.name)
+            if not p:
+                raise ValueError(f"нет проекта {a.name}")
+            if a.log:
+                os.makedirs(os.path.dirname(os.path.abspath(a.log)), exist_ok=True)
+                sys.stdout = sys.stderr = open(a.log, "a", encoding="utf-8")
+                print(f"== {conf.now()} do: {a.request}")
+            draft = planner.make(con, p, a.request, conf.load_project_config(p["path"], p["name"]),
+                                 brain=_list(a.brain))
+            print(planner.summary_md(draft))
+            if not a.yes:
+                print(f"\nчерновик {draft['id']}; утвердить и сделать: jarvis-code approve {a.name} --run")
+            else:
+                planner.approve(con, p, draft["id"])
+                summary = orchestrator.run(con, a.name)
+                print("итог: " + ", ".join(f"{k}: {len(v)}" for k, v in summary["by_state"].items()))
+        elif a.cmd == "brain":
+            p = db.project(con, a.name)
+            if not p:
+                raise ValueError(f"нет проекта {a.name}")
+            changed = project.set_brain(con, p, "*" if a.tasks.strip() == "*" else _list(a.tasks), a.models)
+            print(f"мозг {', '.join(conf.resolve_models(a.models))} — задачи: {', '.join(changed) or 'нет подходящих'}")
+        elif a.cmd == "plans":
+            for d in planner.drafts(a.name):
+                print(f"{d['id']}  {d['status']:<9} {d['planner']:<22} задач {len(d['plan']['tasks'])}  {d['request'][:70]}")
         elif a.cmd == "task":
             p = db.project(con, a.name)
             if not p:
                 raise ValueError(f"нет проекта {a.name}")
+            limits = {k: v for k, v in (("files", a.max_files), ("lines", a.max_lines)) if v}
             project.add_task(con, p, a.key, a.title, a.goal, _list(a.files), _list(a.accept), _list(a.depends),
-                             a.budget, a.allow_deps)
+                             a.budget, a.allow_deps, a.per_model, limits, a.critical, models=_list(a.models))
             print(f"задача {a.key} добавлена")
         elif a.cmd == "run":
             if a.log:
@@ -147,7 +264,7 @@ def main(argv=None) -> int:
                 print(f"{r['model']:<40} {r['role']:<9} попыток {r['tries']:>3}  принято {rate:>4.0%}  с первой {r['first_pass']:>3}"
                       f"  ошибок {r['errors']:>3}  в среднем {r['secs'] / max(r['tries'], 1):>5.0f} с")
         return 0
-    except (ValueError, orchestrator.Locked, RuntimeError) as ex:
+    except (ValueError, orchestrator.Locked, RuntimeError, planner.PlanError) as ex:
         print(f"ошибка: {ex}", file=sys.stderr)
         return 1
     finally:

@@ -7,11 +7,14 @@ There is no Python library for the 2.x API; its operations are reached with `ope
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 
 from . import conf, procs
 
@@ -51,6 +54,15 @@ def env(model: str = "") -> dict:
             e["PLAYWRIGHT_MCP_EXTENSION_TOKEN"] = f.read().strip()
     except OSError:
         pass
+    account = conf.modal_account()                  # heretic 120B on Modal: provider "modal" of the config
+    if account:
+        e["HERETIC_BASE_URL"] = account["url"] + "/v1"
+        try:
+            with open(os.path.join(conf.MODAL_KEY_DIR, account.get("key_file") or "modal-agent-key.txt"),
+                      encoding="utf-8") as f:
+                e["MODAL_AGENT_KEY"] = f.read().strip()
+        except OSError:
+            pass
     rules_dir = os.path.join(conf.PROFILE, "config", "opencode")
     os.makedirs(rules_dir, exist_ok=True)
     try:                                    # the owner's house rules for every OpenCode of his, as in the GLM setup
@@ -94,6 +106,75 @@ def ensure_service(e: dict) -> str:
 def interrupt(session: str, e: dict) -> None:
     if session:
         opencode(["api", "session.interrupt", "--param", f"sessionID={session}"], e, timeout=60)
+
+
+def modal_spend(con, account: dict, now: dt.datetime | None = None) -> float:
+    """Estimated Modal spend this calendar month, from the journal: GPU time of attempts and wake-ups, plus the idle
+    tail the container keeps after each use (scaledown). An estimate on the safe side, not Modal's bill."""
+    now = now or dt.datetime.now().astimezone()
+    month = now.strftime("%Y-%m")
+    secs, uses = 0.0, 0
+    for r in con.execute("select at, data from event where kind='modal'"):
+        if not str(r["at"]).startswith(month):
+            continue
+        d = json.loads(r["data"] or "{}")
+        secs += float(d.get("secs") or 0) + float(d.get("wake") or 0)
+        uses += 1
+    secs += uses * 60 * float(account.get("scaledown_minutes") or 5)
+    return secs / 3600 * float(account.get("gpu_usd_per_hour") or 2.5)
+
+
+def http_json(url: str, body: dict | None = None, headers: dict | None = None, timeout: int = 30):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method="POST" if data else "GET",
+                                 headers={"Content-Type": "application/json", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8") or "{}")
+
+
+def prepare(model: str, e: dict | None, con=None, wake_minutes: int = 15) -> dict:
+    """Get the brain ready before an attempt. modal/*: the budget guard, then wake the A100 (cold start ~90 s);
+    own/*: ask the router whether the local model is loaded. A brain that is not ready is a quota-like failure:
+    the task waits and its budget is not spent."""
+    ok = {"ok": True, "error": "", "quota": False, "wake": 0.0}
+    if model.startswith("modal/"):
+        account = conf.modal_account()
+        if not account:
+            return {**ok, "ok": False, "quota": True,
+                    "error": "аккаунт Modal не настроен: modal/account.json (образец — modal/account.example.json)"}
+        if con is not None and not account.get("paid_allowed"):
+            spent, credit = modal_spend(con, account), float(account.get("monthly_credit_usd") or 0)
+            if spent >= credit:
+                return {**ok, "ok": False, "quota": True,
+                        "error": f"Modal: по оценке за месяц потрачено ${spent:.2f} из бесплатных ${credit:.0f}; "
+                                 "платное — только если владелец поставит paid_allowed в modal/account.json"}
+        started = time.monotonic()
+        deadline = started + wake_minutes * 60
+        last = ""
+        while time.monotonic() < deadline:
+            try:
+                if (http_json(account["url"] + "/health", timeout=200) or {}).get("status") == "ok":
+                    return {**ok, "wake": round(time.monotonic() - started, 1)}
+            except (OSError, ValueError) as ex:
+                last = str(ex)[:200]
+            time.sleep(5)
+        return {**ok, "ok": False, "quota": True, "wake": round(time.monotonic() - started, 1),
+                "error": f"Modal не проснулся за {wake_minutes} мин: {last}"}
+    if model.startswith("own/"):
+        key = (e or {}).get("SWARM_API_KEY") or ""
+        try:
+            http_json("http://127.0.0.1:18200/v1/chat/completions",
+                      {"model": model.split("/", 1)[1], "max_tokens": 1, "messages": [{"role": "user", "content": "ok"}]},
+                      {"Authorization": f"Bearer {key}", "x-swarm-max-wait": "0"}, timeout=120)
+            return ok
+        except urllib.error.HTTPError as ex:
+            body = ex.read().decode("utf-8", "replace")[:400]
+            return {**ok, "ok": False, "quota": True,
+                    "error": f"локальная модель {model} не готова (рой {ex.code}): {body}. Запустите её профиль "
+                             "(Start-Qwen.ps1 -Profile … или Qwen-Menu)"}
+        except (OSError, ValueError) as ex:
+            return {**ok, "ok": False, "quota": True, "error": f"рой на ноутбуке не отвечает: {str(ex)[:200]}"}
+    return ok
 
 
 QUOTA_WORDS = ("429", "quota", "rate limit", "rate_limit", "too many requests", "insufficient", "limit reached",

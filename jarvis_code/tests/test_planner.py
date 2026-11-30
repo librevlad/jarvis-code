@@ -1,0 +1,189 @@
+"""Planner without real models: a fake asker answers; git, pytest and the program's checks are real."""
+import json
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from jarvis_code import conf, context, db, gitops, orchestrator, planner, project, review  # noqa: E402
+
+ACCEPT_VERDICT = "ВЕРДИКТ: принять\nИСПРАВИТЬ:\nнет\nРИСКИ:\n- мало крайних случаев\n"
+ADD = "def add(a, b):\n    return a + b\n"
+MUL_TEST = "from calc import mul\n\n\ndef test_mul():\n    assert mul(2, 3) == 6\n    assert mul(-1, 5) == -5\n"
+ADD_TEST = "from calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n"
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    prof = tmp_path / "profile"
+    for k, v in (("PROFILE", prof), ("DB_PATH", prof / "jc.db"), ("WT_DIR", prof / "wt"), ("LOCK_DIR", prof / "locks")):
+        monkeypatch.setattr(conf, k, str(v))
+    monkeypatch.setattr(conf, "DEFAULT_MODELS", ["m1", "m2"])
+    monkeypatch.setattr(conf, "DEFAULT_REVIEWERS", ["r1/x"])
+    monkeypatch.setattr(review, "ask", lambda *a, **k: "ВЕРДИКТ: принять\nИСПРАВИТЬ:\nнет\nРИСКИ:\nнет")
+
+    def no_planner(*a, **k):
+        raise RuntimeError("нет планировщика в тестах")
+
+    monkeypatch.setattr(planner, "ask", no_planner)
+    con = db.connect(str(prof / "jc.db"))
+    p = project.create(con, "calc", "калькулятор", str(tmp_path / "calc"))
+    with open(os.path.join(p["path"], "calc.py"), "w", encoding="utf-8") as f:
+        f.write(ADD)
+    gitops.git(["add", "-A"], p["path"])
+    gitops.git(["commit", "-q", "-m", "add"], p["path"])
+    yield con, db.project(con, "calc")
+    con.close()
+
+
+def plan_text(tasks, files, summary="умножение"):
+    return "Вот план:\n```json\n" + json.dumps({"summary": summary, "questions": [], "assumptions": [],
+                                                 "acceptance_files": files, "tasks": tasks}, ensure_ascii=False) + "\n```"
+
+
+MUL_TASK = {"key": "mul", "title": "умножение", "goal": "в calc.py функция mul(a, b) — произведение",
+            "files": ["calc.py"], "accept": ["tests/acceptance/test_mul.py"]}
+
+
+class Asker:
+    """Answers by role: planner answers come from `plans` in order, critic answers from `critics`."""
+
+    def __init__(self, plans, critics=(ACCEPT_VERDICT,), fail=()):
+        self.plans, self.critics, self.fail = list(plans), list(critics), set(fail)
+        self.calls = []
+
+    def __call__(self, model, prompt, wt, timeout, e, system):
+        self.calls.append((model, system, prompt))
+        if model in self.fail:
+            raise RuntimeError(f"{model} недоступен")
+        if system == review.SYSTEM:
+            return self.critics.pop(0) if len(self.critics) > 1 else self.critics[0]
+        return self.plans.pop(0) if len(self.plans) > 1 else self.plans[0]
+
+
+def cfg_of(p, **over):
+    cfg = conf.load_project_config(p["path"], p["name"])
+    cfg.update(planners=["pl/a", "pl/b"], critics=["cr/x"], **over)
+    return cfg
+
+
+class ByKey:
+    """A fake executor that writes files depending on the task key in the worktree name (<key>-<n>)."""
+
+    def __init__(self, mapping):
+        self.mapping, self.keys = mapping, []
+
+    def __call__(self, wt, message, model, title, timeout, on_session=None, e=None):
+        key = os.path.basename(wt).rsplit("-", 1)[0]
+        self.keys.append(key)
+        for rel, text in (self.mapping.get(key) or {}).items():
+            full = os.path.join(wt, *rel.split("/"))
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as f:
+                f.write(text)
+        return {"session": "s", "text": "ok", "tools": [], "tokens": 1, "rc": 0, "error": "", "timed_out": False,
+                "finished": True, "secs": 0.1, "model": model, "quota": False}
+
+
+def test_context_is_compact_and_points_at_the_related_code(env):
+    con, p = env
+    integ = gitops.ensure_integration(p["path"], p["base"], p["integration"], project.wt_root("calc"))
+    gitops.sync_with_base(integ, p["base"])
+    ctx = context.build(con, p, "добавь умножение mul рядом с add в calc", conf.load_project_config(p["path"]), integ,
+                        budget=20000)
+    assert "Карта кода" in ctx and "def add" in ctx and "## Файл calc.py" in ctx and len(ctx) <= 20000
+    assert "Защищённые файлы" in ctx and "tests/acceptance/**" in ctx
+
+
+def test_valid_plan_becomes_a_draft_then_runs_after_approval(env):
+    con, p = env
+    asker = Asker([plan_text([MUL_TASK], {"tests/acceptance/test_mul.py": MUL_TEST})])
+    draft = planner.make(con, p, "добавь умножение", cfg_of(p), asker=asker, log=lambda *_: None)
+    assert draft["planner"] == "pl/a" and draft["critic"]["verdict"] == "accept" and draft["status"] == "draft"
+    assert "mul" in planner.summary_md(draft) and "мало крайних случаев" in planner.summary_md(draft)
+    assert not db.tasks(con, p["id"])                                   # nothing runs before approval
+    planner.approve(con, p)
+    orchestrator.run(con, "calc", executor=ByKey({"mul": {"calc.py": ADD + "\n\ndef mul(a, b):\n    return a * b\n"}}),
+                     log=lambda *_: None)
+    assert {t["key"]: t["state"] for t in db.tasks(con, p["id"])} == {"mul": "accepted"}
+
+
+def test_plan_problems_go_back_to_the_model_with_the_list(env):
+    con, p = env
+    green = dict(MUL_TASK, key="dup", accept=["tests/acceptance/test_add.py"], files=["calc.py", "nope.py"])
+    bad = plan_text([green], {"tests/acceptance/test_add.py": ADD_TEST})
+    good = plan_text([MUL_TASK], {"tests/acceptance/test_mul.py": MUL_TEST})
+    asker = Asker([bad, good])
+    draft = planner.make(con, p, "умножение", cfg_of(p), asker=asker, log=lambda *_: None)
+    assert draft["plan"]["tasks"][0]["key"] == "mul"
+    second = [c for c in asker.calls if c[1] == planner.SYSTEM][1][2]
+    assert "файла nope.py нет в проекте" in second
+    # the green test is caught only once the frame is fine: send a plan whose only fault is an already passing test
+    asker2 = Asker([plan_text([dict(MUL_TASK, key="dup2", accept=["tests/acceptance/test_add2.py"])],
+                              {"tests/acceptance/test_add2.py": ADD_TEST}), good])
+    planner.make(con, p, "умножение", cfg_of(p), asker=asker2, log=lambda *_: None)
+    assert "уже проходит на текущем коде" in [c for c in asker2.calls if c[1] == planner.SYSTEM][1][2]
+
+
+def test_next_planner_takes_over_and_none_means_plan_error(env):
+    con, p = env
+    good = plan_text([MUL_TASK], {"tests/acceptance/test_mul.py": MUL_TEST})
+    draft = planner.make(con, p, "умножение", cfg_of(p), asker=Asker([good], fail={"pl/a"}), log=lambda *_: None)
+    assert draft["planner"] == "pl/b"
+    with pytest.raises(planner.PlanError):
+        planner.make(con, p, "умножение", cfg_of(p), asker=Asker([good], fail={"pl/a", "pl/b"}), log=lambda *_: None)
+    with pytest.raises(planner.PlanError):                              # answers, but never a valid plan
+        planner.make(con, p, "умножение", cfg_of(p), asker=Asker(["нет плана"]), log=lambda *_: None)
+
+
+def test_critic_fix_gets_one_revision_that_must_pass_the_checks(env):
+    con, p = env
+    first = plan_text([MUL_TASK], {"tests/acceptance/test_mul.py": MUL_TEST})
+    zero_test = MUL_TEST.replace("assert mul(-1, 5) == -5", "assert mul(-1, 5) == -5\n    assert mul(0, 7) == 0")
+    revised = plan_text([MUL_TASK], {"tests/acceptance/test_mul.py": zero_test})
+    critic = "ВЕРДИКТ: исправить\nИСПРАВИТЬ:\n1) mul — нет случая с нулём — добавить mul(0, 7)\nРИСКИ:\nнет"
+    draft = planner.make(con, p, "умножение", cfg_of(p), asker=Asker([first, revised], [critic]), log=lambda *_: None)
+    assert "mul(0, 7)" in draft["plan"]["acceptance_files"]["tests/acceptance/test_mul.py"]
+    assert draft["critic"]["verdict"] == "fix" and any("после критика" in h for h in draft["history"])
+
+
+def test_stuck_task_is_split_once_and_its_dependents_follow_the_last_part(env):
+    con, p = env
+    project.import_plan(con, p, {
+        "acceptance_files": {"tests/acceptance/test_hard.py": "from calc import power\n\n\ndef test_power():\n"
+                                                              "    assert power(2, 10) == 1024\n",
+                             "tests/acceptance/test_dep.py": "from calc import square\n\n\ndef test_square():\n"
+                                                             "    assert square(3) == 9\n"},
+        "tasks": [{"key": "hard", "title": "степень", "goal": "power(a, n)", "files": ["calc.py"],
+                   "accept": ["tests/acceptance/test_hard.py"], "budget": 2},
+                  {"key": "dep", "title": "квадрат", "goal": "square(x) через power", "files": ["calc.py"],
+                   "accept": ["tests/acceptance/test_dep.py"], "depends": ["hard"]}]})
+    split_plan = plan_text(
+        [{"key": "hard-1", "title": "умножение", "goal": "mul(a, b)", "files": ["calc.py"],
+          "accept": ["tests/acceptance/test_hard_mul.py"]},
+         {"key": "hard-2", "title": "степень через mul", "goal": "power(a, n)", "files": ["calc.py"],
+          "accept": ["tests/acceptance/test_hard.py"], "depends": ["hard-1"]}],
+        {"tests/acceptance/test_hard_mul.py": MUL_TEST})
+    with_mul = ADD + "\n\ndef mul(a, b):\n    return a * b\n"
+    with_pow = with_mul + "\n\ndef power(a, n):\n    r = 1\n    for _ in range(n):\n        r = mul(r, a)\n    return r\n"
+    executor = ByKey({"hard": {"calc.py": ADD + "\n\ndef power(a, n):\n    return 0\n"},      # always wrong
+                      "hard-1": {"calc.py": with_mul}, "hard-2": {"calc.py": with_pow},
+                      "dep": {"calc.py": with_pow + "\n\ndef square(x):\n    return power(x, 2)\n"}})
+    orchestrator.run(con, "calc", executor=executor, log=lambda *_: None, planner_asker=Asker([split_plan]))
+    states = {t["key"]: t["state"] for t in db.tasks(con, p["id"])}
+    assert states == {"hard": "cancelled", "dep": "accepted", "hard-1": "accepted", "hard-2": "accepted"}
+    dep = [t for t in db.tasks(con, p["id"]) if t["key"] == "dep"][0]
+    assert json.loads(dep["depends"]) == ["hard-2"]
+    hard = [t for t in db.tasks(con, p["id"]) if t["key"] == "hard"][0]
+    assert hard["replans"] == 1 and "разбита на hard-1, hard-2" in hard["why"]
+    assert executor.keys.count("hard") == 2                             # its own budget first, then the split
+
+
+def test_split_failure_leaves_the_task_with_the_owner(env):
+    con, p = env
+    project.import_plan(con, p, {"acceptance_files": {"tests/acceptance/test_mul.py": MUL_TEST},
+                                 "tasks": [dict(MUL_TASK, budget=1)]})
+    orchestrator.run(con, "calc", executor=ByKey({}), log=lambda *_: None, planner_asker=Asker(["не знаю"]))
+    t = db.tasks(con, p["id"])[0]
+    assert t["state"] == "needs_owner" and t["replans"] == 0

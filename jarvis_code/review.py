@@ -98,14 +98,15 @@ def parse(text: str) -> dict:
     return {"verdict": verdict, "fixes": fixes[:12], "risks": risks[:8]}
 
 
-def ask_router(model: str, prompt: str, privacy: str = "any", timeout: int = 300) -> str:
+def ask_router(model: str, prompt: str, privacy: str = "any", timeout: int = 300, system: str = SYSTEM,
+               max_tokens: int = 4000) -> str:
     try:
         with open(conf.SWARM_KEY, encoding="utf-8") as f:
             key = f.readline().strip()
     except OSError:
         key = ""
-    body = json.dumps({"model": model.split("/", 1)[1], "temperature": 0.2, "max_tokens": 4000,
-                       "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]}).encode()
+    body = json.dumps({"model": model.split("/", 1)[1], "temperature": 0.2, "max_tokens": max_tokens,
+                       "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}).encode()
     req = urllib.request.Request(ROUTER, data=body, method="POST", headers={
         "Content-Type": "application/json", "Authorization": f"Bearer {key}", "x-icg-privacy": privacy,
         "x-swarm-max-wait": "0"})

@@ -6,7 +6,7 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from jarvis_code import conf, db, gates, gitops, orchestrator, project, review  # noqa: E402
+from jarvis_code import conf, db, gates, gitops, orchestrator, planner, project, review  # noqa: E402
 
 ACCEPT_VERDICT = "ВЕРДИКТ: принять\nИСПРАВИТЬ:\nнет\nРИСКИ:\nнет\n"
 
@@ -30,6 +30,11 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(conf, "DEFAULT_REVIEWERS", ["r1/x", "r2/y"])
     # no real router or OpenCode in tests: by default every second opinion says "принять"
     monkeypatch.setattr(review, "ask", lambda *a, **k: ACCEPT_VERDICT)
+
+    def no_planner(*a, **k):                    # and no planner: a stuck task stays with the owner here
+        raise RuntimeError("нет планировщика в тестах")
+
+    monkeypatch.setattr(planner, "ask", no_planner)
     con = db.connect(str(prof / "jc.db"))
     yield con, tmp_path
     con.close()
@@ -139,9 +144,10 @@ def test_ladder_switches_models_and_hands_over_after_budget(env):
     make(con, tmp, [ADD])
     fake = Fake({"calc.py": BAD_ADD})
     orchestrator.run(con, "demo", executor=fake, log=lambda *_: None)
-    assert fake.models == ["m1", "m1", "m2"]                    # same model with feedback, then the next one
+    # task budget 4, two attempts per model: same model with feedback, then the next one
+    assert fake.models == ["m1", "m1", "m2", "m2"]
     t = db.tasks(con, db.project(con, "demo")["id"])[0]
-    assert t["state"] == "needs_owner" and "после 3 попыток" in t["why"]
+    assert t["state"] == "needs_owner" and "после 4 попыток" in t["why"]
     assert all(a["feedback"] for a in db.attempts(con, t["id"]))   # every refusal says why, for the next attempt
 
 
@@ -414,6 +420,32 @@ def test_choose_model_ladder():
     assert orchestrator.choose_model(ms, [h("b", s="1"), h("b", s="1")]) == "c"
     assert orchestrator.choose_model(ms, [h("a", "quota")]) == "b"
     assert orchestrator.choose_model(ms, [h("c", "executor_error")]) == "a"
+    # a model's share is per task, not per streak: "a" spent two, so it is skipped later too
+    assert orchestrator.choose_model(ms, [h("a", s="1"), h("a", s="2"), h("b", s="3"), h("b", s="4")]) == "c"
+    assert orchestrator.choose_model(ms, [h(m, s=str(i)) for i, m in enumerate("aabbcc")]) is None
+    assert orchestrator.choose_model(ms, [h("a", s="1")], per_model=1) == "b"
+    assert orchestrator.choose_model(["solo"], [h("solo", s="1")], per_model=3) == "solo"
+
+
+def test_task_contract_overrides_the_frame_and_critical_requires_review(env):
+    con, tmp = env
+    big = "def add(a, b):\n" + "".join(f"    x{i} = {i}\n" for i in range(30)) + "    return a + b\n"
+    make(con, tmp, [dict(ADD, budget=1, limits={"lines": 10})])
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": big}), log=lambda *_: None)
+    t = db.tasks(con, db.project(con, "demo")["id"])[0]
+    assert "слишком большое изменение" in db.attempts(con, t["id"])[0]["feedback"] and "пределе 10" in \
+        db.attempts(con, t["id"])[0]["feedback"]
+
+
+def test_critical_task_waits_when_nobody_can_review(env):
+    con, tmp = env
+    make(con, tmp, [dict(ADD, critical=True)])
+
+    def down(*a):
+        raise OSError("router down")
+
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_ADD}), log=lambda *_: None, reviewer=down)
+    assert states(con)["add"] == "waiting_quota"                # best effort is not allowed for critical code
 
 
 def test_gate_patterns():

@@ -91,6 +91,24 @@ end;
 """
 
 
+# Columns added after the first version: (table, column, definition). `connect` adds what an older base lacks.
+MIGRATIONS = [
+    ("task", "per_model", "integer not null default 2"),      # attempts one model may spend on the task
+    ("task", "limits", "text not null default '{}'"),         # the task's own frame: {"files": N, "lines": M}
+    ("task", "critical", "integer not null default 0"),       # second opinion required, never best effort
+    ("task", "replans", "integer not null default 0"),        # how many times the planner split this task
+    ("task", "parent", "text not null default ''"),           # the task this one was split from
+    ("task", "models", "text not null default '[]'"),         # the task's own brains, instead of the project's
+]
+
+
+def _migrate(con) -> None:
+    for table, column, definition in MIGRATIONS:
+        have = {r["name"] for r in con.execute(f"pragma table_info({table})")}
+        if column not in have:
+            con.execute(f"alter table {table} add column {column} {definition}")
+
+
 def connect(path: str | None = None) -> sqlite3.Connection:
     path = path or conf.DB_PATH
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -100,6 +118,7 @@ def connect(path: str | None = None) -> sqlite3.Connection:
     con.execute("pragma foreign_keys=on")
     con.execute("pragma busy_timeout=30000")
     con.executescript(SCHEMA)
+    _migrate(con)
     return con
 
 
