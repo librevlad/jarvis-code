@@ -254,7 +254,9 @@ def merged_keys(integ_wt: str) -> set:
     """Task keys accepted on the integration branch, read from the merge messages ("jc: принято <key>")."""
     keys = set()
     for line in git(["log", "--reverse", "--format=%s"], integ_wt, check=False).splitlines():
-        m = re.match(r"jc: (принято|откат) (\S+)", line)
+        # a key never has a colon (project.KEY_RE): "jc: откат add: после слияния…" is the key "add", not "add:" —
+        # before 30.11 the colon was taken in and a reverted task still counted as merged after a crash
+        m = re.match(r"jc: (принято|откат) ([^\s:]+)", line)
         if m:
             (keys.add if m.group(1) == "принято" else keys.discard)(m.group(2))
     return keys

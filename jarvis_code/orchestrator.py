@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sys
 
 from . import conf, db, gates, gitops, packet, planner, procs, project, review, runner
 
@@ -240,7 +242,9 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
     ch = gitops.changes(wt, base)
     report = res.get("text") or ""
     secs = float(res.get("secs") or 0)
-    if res.get("error") and not ch["files"]:
+    # a provider that went away mid-work (quota, the router down) leaves half a change: it is not judged, the task
+    # waits and the attempt does not count
+    if res.get("error") and (not ch["files"] or res.get("quota")):
         outcome = "quota" if res.get("quota") else "executor_error"
         fb = f"Исполнитель {model} не отработал: {res['error'][:500]}"
         _finish(con, aid, outcome, outcome, {}, fb, report, int(res.get("tokens") or 0), secs)
@@ -383,20 +387,61 @@ def run(con, name: str, executor=None, only: str | None = None, max_tasks: int |
         unlock(lk)
 
 
-def promote(con, prow, cfg: dict, log=print) -> str:
+SMOKE = ("import jarvis_code.__main__, jarvis_code.orchestrator, jarvis_code.planner, jarvis_code.control, "
+         "jarvis_code.autopilot, jarvis_code.navigator")
+
+
+def smoke(path: str, name: str) -> str:
+    """A project that is JARVIS Code itself runs from its checkout: after a promotion the new code must start —
+    import every module and run `status` against the real database. "" — it works (or this is not JARVIS Code)."""
+    if not os.path.isfile(os.path.join(path, "jarvis_code", "__main__.py")):
+        return ""
+    python = conf.VENV_PYTHON if os.path.exists(conf.VENV_PYTHON) else sys.executable
+    env = dict(os.environ, PYTHONPATH=path, JC_HOME=conf.HOME, PYTHONIOENCODING="utf-8")
+    for argv in ([python, "-c", SMOKE], [python, "-m", "jarvis_code", "status", name]):
+        rc, out = procs.run(argv, cwd=path, timeout=180, env=env)
+        if rc != 0:
+            return f"{' '.join(argv[1:3])}: код {rc}: {out.strip()[-600:]}"
+    return ""
+
+
+def promote(con, prow, cfg: dict, log=print, check=smoke) -> str:
     """The "auto" mode: every accepted task goes into the base branch at once, so the next run already works with
     it — this is how the live JARVIS Code (C:\\work\\jc-self) improves itself. A task the executors could not do
     (needs_owner, a split parent) was never merged and does not hold back the rest. The base moved on its own —
-    git refuses the fast-forward; the next run brings the base into the integration branch and tries again."""
+    git refuses the fast-forward; the next run brings the base into the integration branch and tries again.
+
+    Rollback: the new code of JARVIS Code that does not start (check) puts the base back where it was, reverts the
+    promoted task merges on the integration branch and gives those tasks to the review with the reason."""
+    prev = gitops.head(prow["path"])
     try:
         commit = gitops.accept_to_main(prow["path"], prow["base"], prow["integration"],
                                        shared=not cfg.get("guard_owner_checkout", True))
     except gitops.GitError as ex:
         log(f"режим «сама»: {prow['base']} пока не обновлена — {str(ex)[:300]}")
         return ""
-    db.event(con, "main", prow["id"], commit=commit, mode="auto")
-    log(f"режим «сама»: {prow['base']} обновлена до {commit[:8]}")
-    return commit
+    problem = check(prow["path"], prow["name"]) if commit != prev else ""
+    if not problem:
+        db.event(con, "main", prow["id"], commit=commit, prev=prev, mode="auto", check="ok")
+        log(f"режим «сама»: {prow['base']} обновлена {prev[:8]} → {commit[:8]}, новый код запускается")
+        return commit
+    gitops.git(["reset", "--hard", prev], prow["path"])
+    integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"], project.wt_root(prow["name"]))
+    keys = []
+    for line in gitops.git(["log", "--first-parent", "--format=%H %s", f"{prev}..{commit}"], integ).splitlines():
+        sha, _, subject = line.partition(" ")
+        m = re.match(r"jc: принято (\S+)", subject)
+        if m:
+            gitops.git(["revert", "--no-edit", "-m", "1", sha], integ)
+            gitops.git(["commit", "--amend", "-q", "-m", f"jc: откат {m.group(1)}: новый код не запустился"], integ)
+            keys.append(m.group(1))
+    for r in db.tasks(con, prow["id"]):
+        if r["key"] in keys:
+            db.set_state(con, r["id"], "needs_owner", f"откат: после принятия новый код не запустился — {problem[:300]}")
+    db.event(con, "rollback", prow["id"], commit=commit, prev=prev, tasks=keys, problem=problem[:1000])
+    log(f"режим «сама»: новый код {commit[:8]} не запустился — {prow['base']} возвращена на {prev[:8]}, "
+        f"откачены {', '.join(keys) or 'нет задач'}: {problem[:200]}")
+    return ""
 
 
 def summarize(con, prow) -> dict:
