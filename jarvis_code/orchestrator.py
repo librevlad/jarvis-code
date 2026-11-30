@@ -218,7 +218,7 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
     task = task_dict(t)
     cfg = effective(cfg, task)
     device_models = getattr(executor, "models", None)     # a JARVIS Network worker runs only what it has
-    if device_models:
+    if callable(device_models) and getattr(executor, "worker", ""):
         have = device_models()
         cfg["models"] = [m for m in cfg["models"] if m in have] or cfg["models"]
     hist = [dict(a) for a in db.finished_attempts(con, t["id"])]

@@ -31,7 +31,7 @@ def net(env, monkeypatch, tmp_path):
     whome = tmp_path / "worker"
     (whome / "kit").mkdir(parents=True)
     (whome / "kit" / "current.txt").write_text(network.code_version(), encoding="utf-8")
-    (whome / "worker.json").write_text("﻿" + json.dumps({"name": "ПК Насти", "masters": [
+    (whome / "worker.json").write_text("﻿" + json.dumps({"name": "ПК Насти", "models": ["m1", "m2"], "masters": [
         {"url": f"http://127.0.0.1:{port}", "token": token, "worker": wid}]}), encoding="utf-8")   # with a BOM
     yield con, tmp, wid, whome, path
     srv.shutdown()
@@ -78,7 +78,18 @@ def test_a_worker_executes_a_slot_attempt_and_the_master_accepts_it(net, monkeyp
     integ = os.path.join(conf.WT_DIR, "demo", "_integration")
     assert Path(integ, "calc.py").read_text(encoding="utf-8").replace("\r\n", "\n") == GOOD_ADD
     st = network.state(wid)
-    assert st["caps"]["cpu"] and "opencode/big-pickle" in st["caps"]["models"]
+    assert st["caps"]["cpu"] and st["caps"]["models"] == ["m1", "m2"]
+    assert seen[0][1] == "m1"                                  # a model the worker said it has
+
+
+def test_a_model_the_worker_does_not_have_is_never_sent(net, monkeypatch):
+    con, tmp, wid, whome, _ = net
+    as_worker(monkeypatch, whome)
+    worker.one_round({}, None)                                 # hello: it has m1 and m2
+    ex = network.remote(wid)
+    res = ex(str(tmp), "m", "swarm/smart", "t", 60)
+    assert res["quota"] and "нет модели swarm/smart" in res["error"]
+    assert not os.listdir(network.net_dir("leases")) if os.path.isdir(network.net_dir("leases")) else True
 
 
 def test_a_silent_worker_does_not_spend_the_attempt(net, monkeypatch):
