@@ -171,3 +171,34 @@ def test_the_invitation_is_one_file_and_its_powershell_parses(net, tmp_path):
     cfg = network.config()["workers"][wid]
     assert cfg["projects"] == ["demo"] and cfg["owner"] == "family"
     assert token not in json.dumps(network.config()) and cfg["token_sha"]           # only the hash stays here
+
+
+def test_a_worker_gets_only_the_projects_files_the_task_needs(env, tmp_path):
+    con, tmp = env
+    wt = str(tmp_path / "proj")
+    gitops.git(["init", "-q", wt], str(tmp_path))
+    for rel in ("jarvis_code/a.py", "tests/test_a.py", "device/homepc.ps1", "money/plan.md", "CLAUDE.md"):
+        Path(wt, *rel.split("/")).parent.mkdir(parents=True, exist_ok=True)
+        Path(wt, *rel.split("/")).write_text("x", encoding="utf-8")
+    Path(wt, "secret.env").write_text("KEY=1", encoding="utf-8")                  # untracked: never sent
+    gitops.git(["add", "jarvis_code", "tests", "device", "money", "CLAUDE.md"], wt)
+    gitops.git(["commit", "-q", "-m", "b"], wt)
+    import io
+    import zipfile
+    names = lambda data: sorted(n for n in zipfile.ZipFile(io.BytesIO(data)).namelist() if not n.endswith("/"))
+    assert names(network.tree_zip(wt, ["jarvis_code", "tests/test_a.py", "new_file.py"])) == \
+        ["jarvis_code/a.py", "tests/test_a.py"]
+    whole = names(network.tree_zip(wt, []))
+    assert "secret.env" not in whole and "money/plan.md" in whole              # no network_paths: tracked tree
+
+
+def test_an_invitation_is_revoked_at_once(net, monkeypatch):
+    con, tmp, wid, whome, _ = net
+    as_worker(monkeypatch, whome)
+    worker.one_round({}, None)
+    assert network.available(wid)
+    ex = network.remote(wid)
+    assert network.revoke(wid) and not network.revoke(wid)
+    assert not network.available(wid)
+    assert worker.one_round({}, None) == "revoked"                              # the token gets 401 now
+    assert "отозвано" in (whome / "logs" / "worker.log").read_text(encoding="utf-8")

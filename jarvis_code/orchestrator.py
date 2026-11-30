@@ -221,6 +221,7 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
     if callable(device_models) and getattr(executor, "worker", ""):
         have = device_models()
         cfg["models"] = [m for m in cfg["models"] if m in have] or cfg["models"]
+        executor.extra_paths = list(task["files"]) + list(task["accept"])     # its files go with the task
     hist = [dict(a) for a in db.finished_attempts(con, t["id"])]
     n = len(db.attempts(con, t["id"])) + 1
     model = choose_model(cfg["models"], hist, task["per_model"])
@@ -395,7 +396,7 @@ def run(con, name: str, executor=None, only: str | None = None, max_tasks: int |
         e = None
         if worker:
             from . import network
-            executor = executor or network.remote(worker)
+            executor = executor or network.remote(worker, cfg.get("network_paths"))
         elif executor is None:
             e = runner.env(cfg["models"][0])
             log("сервер OpenCode: " + runner.ensure_service(e))
