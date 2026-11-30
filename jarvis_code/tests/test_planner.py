@@ -203,3 +203,29 @@ def test_split_failure_leaves_the_task_with_the_owner(env):
     orchestrator.run(con, "calc", executor=ByKey({}), log=lambda *_: None, planner_asker=Asker(["не знаю"]))
     t = db.tasks(con, p["id"])[0]
     assert t["state"] == "needs_owner" and t["replans"] == 0
+
+
+def test_split_last_part_really_runs_the_original_test_and_is_not_accepted_while_it_fails(env):
+    con, p = env
+    project.import_plan(con, p, {
+        "acceptance_files": {"tests/acceptance/test_hard.py": "from calc import power\n\n\ndef test_power():\n"
+                                                             "    assert power(2, 10) == 1024\n"},
+        "tasks": [{"key": "hard", "title": "степень", "goal": "power(a, n)", "files": ["calc.py"],
+                   "accept": ["tests/acceptance/test_hard.py"], "budget": 1}]})
+    split_plan = plan_text(
+        [{"key": "hard-1", "title": "умножение", "goal": "mul(a, b)", "files": ["calc.py"], "budget": 1,
+          "accept": ["tests/acceptance/test_hard_mul.py"]},
+         {"key": "hard-2", "title": "степень через mul", "goal": "power(a, n)", "files": ["calc.py"], "budget": 1,
+          "accept": ["tests/acceptance/test_hard.py"], "depends": ["hard-1"]}],
+        {"tests/acceptance/test_hard_mul.py": MUL_TEST})
+    with_mul = ADD + "\n\ndef mul(a, b):\n    return a * b\n"
+    broken = with_mul + "\n\ndef power(a, n):\n    return 0\n"
+    executor = ByKey({"hard": {"calc.py": broken}, "hard-1": {"calc.py": with_mul},
+                      "hard-2": {"calc.py": broken}})
+    orchestrator.run(con, "calc", executor=executor, log=lambda *_: None, planner_asker=Asker([split_plan]))
+    states = {t["key"]: t["state"] for t in db.tasks(con, p["id"])}
+    # the cancelled parent still lists test_hard.py; the last part must run it itself and fail on it
+    assert states == {"hard": "cancelled", "hard-1": "accepted", "hard-2": "needs_owner"}
+    hard2 = [t for t in db.tasks(con, p["id"]) if t["key"] == "hard-2"][0]
+    feedback = db.attempts(con, hard2["id"])[0]["feedback"]
+    assert "test_hard.py" in feedback and "test_hard_mul.py" not in feedback

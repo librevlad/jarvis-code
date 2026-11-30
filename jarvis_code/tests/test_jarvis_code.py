@@ -581,3 +581,33 @@ def test_import_patch_gate_covers_aliases_and_indirect_targets():
         assert "подмена модуля при импорте: app.py:" + str(line) in problems(source)
     assert problems("import json\njson: object\n") == []
     assert problems("import json\nx = (json := 1)\njson.dumps = str\n") == []
+
+
+def test_cancelled_parent_does_not_make_the_split_task_own_test_pending(env):
+    con, tmp = env
+    own = "tests/acceptance/test_power.py"
+    extra = "tests/acceptance/test_power_mul.py"
+    p = make(con, tmp, [
+        {"key": "hard", "goal": "степень", "files": ["calc.py"], "accept": [own]},
+        {"key": "hard-1", "goal": "умножение", "files": ["calc.py"], "accept": [extra]},
+        {"key": "hard-2", "goal": "степень", "files": ["calc.py"], "accept": [own], "depends": ["hard-1"]},
+    ], accept={own: "def test_power():\n    assert False\n", extra: "def test_mul():\n    assert False\n"})
+    rows = {t["key"]: t for t in db.tasks(con, p["id"])}
+    db.set_state(con, rows["hard"]["id"], "cancelled", "разбита на hard-1, hard-2")
+    # the last split part runs the parent's test itself; the earlier part still waits for it
+    assert orchestrator.pending_tests(con, p, "hard-2") == [extra]
+    assert orchestrator.pending_tests(con, p, "hard-1") == [own]
+
+
+def test_shared_test_is_pending_only_for_the_task_that_does_not_own_it(env):
+    con, tmp = env
+    shared = "tests/acceptance/test_shared.py"
+    windows_path = "tests\\acceptance\\test_shared.py"
+    future = "tests/acceptance/test_future.py"
+    p = make(con, tmp, [
+        {"key": "parent", "goal": "родитель", "files": ["calc.py"], "accept": [windows_path, future]},
+        {"key": "child", "goal": "ребёнок", "files": ["calc.py"], "accept": [shared]},
+    ], accept={shared: "def test_shared():\n    assert False\n", future: "def test_future():\n    assert False\n"})
+    # the child runs its own file (other separators are the same file); the parent's unique file stays pending
+    assert orchestrator.pending_tests(con, p, "child") == [future]
+    assert orchestrator.pending_tests(con, p, "parent") == []
