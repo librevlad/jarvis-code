@@ -30,12 +30,13 @@ rem jarvis-code: development on free models on top of OpenCode (C:\\work\\local-
 rem Bare `jarvis-code` opens the OpenCode window in the current folder; `jarvis-code --help` lists the commands.
 setlocal
 set "PYTHONPATH={root}"
+set "JC_HOME={home}"
 set "PYTHONIOENCODING=utf-8"
 "{python}" -m jarvis_code %*
 """
 SH_SHIM = """#!/bin/sh
 # jarvis-code for Git Bash: the same command as jarvis-code.cmd (C:/work/local-ai/jarvis_code/README.md).
-PYTHONPATH='{root}' PYTHONIOENCODING=utf-8 exec '{python}' -m jarvis_code "$@"
+PYTHONPATH='{root}' JC_HOME='{home}' PYTHONIOENCODING=utf-8 exec '{python}' -m jarvis_code "$@"
 """
 
 
@@ -44,12 +45,11 @@ def install_commands(bin_dir: str | None = None) -> list:
     ~/.local/bin — the folder that already holds the owner's `opencode` command and is in his PATH."""
     bin_dir = bin_dir or os.path.join(os.path.expanduser("~"), ".local", "bin")
     os.makedirs(bin_dir, exist_ok=True)
-    python = os.path.join(conf.ROOT, "swarm", ".venv", "Scripts", "python.exe")
-    if not os.path.exists(python):
-        python = sys.executable
+    python = conf.VENV_PYTHON if os.path.exists(conf.VENV_PYTHON) else sys.executable
     out = []
-    for name, text, nl in (("jarvis-code.cmd", CMD_SHIM.format(root=conf.ROOT, python=python), "\r\n"),
+    for name, text, nl in (("jarvis-code.cmd", CMD_SHIM.format(root=conf.ROOT, home=conf.HOME, python=python), "\r\n"),
                            ("jarvis-code", SH_SHIM.format(root=conf.ROOT.replace("\\", "/"),
+                                                          home=conf.HOME.replace("\\", "/"),
                                                           python=python.replace("\\", "/")), "\n")):
         path = os.path.join(bin_dir, name)
         with open(path, "w", encoding="utf-8", newline=nl) as f:
@@ -127,6 +127,9 @@ def main(argv=None) -> int:
     s = sub.add_parser("retry")
     s.add_argument("name"); s.add_argument("key"); s.add_argument("--extra", type=int, default=2)
     sub.add_parser("stats")
+    s = sub.add_parser("control", help="управляющий цикл: один заход (его зовёт автопилот каждые 10 минут)")
+    s.add_argument("name")
+    s.add_argument("--adopt", help="принять уже открытые задачи проекта как текущую цель с этим текстом")
     s = sub.add_parser("service")
     s.add_argument("action", choices=("start", "stop", "status", "pair"))
     s = sub.add_parser("ui", help="окно OpenCode на сервере JARVIS Code в папке (по умолчанию — текущей)")
@@ -265,6 +268,17 @@ def main(argv=None) -> int:
             print("итог: " + ", ".join(f"{k}: {len(v)}" for k, v in summary["by_state"].items()))
         elif a.cmd == "status":
             _print_status(con, a.name)
+        elif a.cmd == "control":
+            from . import control
+            p = db.project(con, a.name)
+            if not p:
+                raise ValueError(f"нет проекта {a.name}")
+            if a.adopt:
+                keys = [r["key"] for r in db.tasks(con, p["id"]) if r["state"] in control.OPEN + ("needs_owner",)]
+                control.adopt(a.name, a.adopt, keys)
+                print(f"цель принята: {len(keys)} открытых задач")
+            else:
+                print(f"управляющий цикл {a.name}: {control.tick(a.name, con=con)}")
         elif a.cmd == "accept":
             commit = orchestrator.accept(con, a.name)
             print(f"основная ветка обновлена до {commit[:8]}")

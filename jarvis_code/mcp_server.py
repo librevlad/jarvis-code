@@ -55,10 +55,9 @@ def start_run(name: str) -> str:
     pid = running(name)
     if pid:
         return f"работа над {name} уже идёт (процесс {pid})"
-    python = os.path.join(conf.ROOT, "swarm", ".venv", "Scripts", "python.exe")
-    python = python if os.path.exists(python) else sys.executable
+    python = conf.VENV_PYTHON if os.path.exists(conf.VENV_PYTHON) else sys.executable
     # the environment travels in the command itself: a process made by WMI gets the user's default one
-    sets = [f'set "PYTHONPATH={conf.ROOT}"', 'set "PYTHONIOENCODING=utf-8"']
+    sets = [f'set "PYTHONPATH={conf.ROOT}"', f'set "JC_HOME={conf.HOME}"', 'set "PYTHONIOENCODING=utf-8"']
     if os.environ.get("JC_PROFILE"):
         sets.append(f'set "JC_PROFILE={os.environ["JC_PROFILE"]}"')
     cmdline = ("cmd.exe /d /c " + "&& ".join(sets)

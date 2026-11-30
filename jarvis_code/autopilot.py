@@ -1,0 +1,236 @@
+"""Autopilot — JARVIS Code works on its own (owner, 30.11.2026: "JARVIS Code должен работать автономно после
+завершения твоей сессии"; "очередь работает автономно, переживает перезапуск, исчерпание квот и отключение
+интернета").
+
+The Windows scheduler starts `python -m jarvis_code.autopilot` every 10 minutes and at logon from C:\\work\\local-ai —
+the stable copy (install-autopilot.ps1). One tick, for every project in <profile>/autopilot.json:
+1. no internet — nothing (attempts would fail and spend their budget): the next tick tries again;
+2. the project's lock is held by a live process — that run goes on, nothing to do;
+3. open tasks — `run` of the live code: the project's own checkout ("live", e.g. C:\\work\\jc-self, where the
+   "auto" mode promotes every accepted task), with JC_HOME pointing here for OpenCode, keys and the profile. The
+   live code crashed (a traceback in the run log) — the same run once more with the stable code of this copy, so a
+   bad self-change cannot stop the queue;
+4. no open tasks — the next request from <profile>/backlog/<project>/*.md (by name): `plan`, `approve`, then the
+   run of step 3. Planned — the file goes to done/; not planned three times — to failed/.
+Quotas need nothing here: every run makes waiting_quota tasks ready again (orchestrator.recover), and a model whose
+free quota came back is the first rung of the ladder again.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+
+from . import conf, procs
+
+OPEN = ("ready", "rework", "waiting_quota", "running", "verifying")
+NET_CHECK = (("opencode.ai", 443), ("github.com", 443), ("1.1.1.1", 443))
+MAX_PLAN_TRIES = 3
+CRASH = "Traceback (most recent call last)"
+
+
+def log(text: str) -> None:
+    os.makedirs(os.path.join(conf.PROFILE, "logs"), exist_ok=True)
+    with open(os.path.join(conf.PROFILE, "logs", "autopilot.log"), "a", encoding="utf-8") as f:
+        f.write(f"[{conf.now()[:19]}] {text}\n")
+
+
+def config() -> dict:
+    try:
+        with open(os.path.join(conf.PROFILE, "autopilot.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def online(hosts=NET_CHECK, timeout: float = 5.0) -> bool:
+    for host, port in hosts:
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def busy(name: str) -> int:
+    """PID of a live process that holds the project's lock, or 0."""
+    try:
+        with open(os.path.join(conf.LOCK_DIR, f"{name}.lock"), encoding="utf-8") as f:
+            pid = int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+    return pid if pid and procs.pid_alive(pid) else 0
+
+
+def open_tasks(name: str) -> int:
+    if not os.path.exists(conf.DB_PATH):
+        return 0
+    con = sqlite3.connect(f"file:{conf.DB_PATH}?mode=ro", uri=True, timeout=30)
+    try:
+        row = con.execute("select count(*) from task t join project p on p.id=t.project_id where p.name=? and "
+                          f"t.state in ({','.join('?' * len(OPEN))})", (name, *OPEN)).fetchone()
+        return int(row[0])
+    finally:
+        con.close()
+
+
+def backlog_dir(name: str) -> str:
+    return os.path.join(conf.PROFILE, "backlog", name)
+
+
+def next_request(name: str) -> str:
+    d = backlog_dir(name)
+    names = sorted(n for n in os.listdir(d) if n.endswith(".md")) if os.path.isdir(d) else []
+    return os.path.join(d, names[0]) if names else ""
+
+
+def _move(path: str, sub: str) -> None:
+    dest = os.path.join(os.path.dirname(path), sub)
+    os.makedirs(dest, exist_ok=True)
+    shutil.move(path, os.path.join(dest, os.path.basename(path)))
+
+
+def call(args: list, code_root: str) -> tuple:
+    """Run `python -m jarvis_code <args>` from `code_root` with this environment; (rc, output)."""
+    python = conf.VENV_PYTHON if os.path.exists(conf.VENV_PYTHON) else sys.executable
+    env = dict(os.environ, PYTHONPATH=code_root, JC_HOME=conf.HOME, PYTHONIOENCODING="utf-8")
+    p = subprocess.run([python, "-m", "jarvis_code", *args], cwd=code_root, env=env, capture_output=True,
+                       creationflags=conf.NO_WINDOW)
+    return p.returncode, (p.stdout + p.stderr).decode("utf-8", "replace")
+
+
+def _log_tail(path: str, start: int) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _size(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def live_root(pc: dict) -> str:
+    live = pc.get("live") or ""
+    return live if live and os.path.isfile(os.path.join(live, "jarvis_code", "__main__.py")) else conf.ROOT
+
+
+def jc(args: list, pc: dict, caller=call, log_file: str = "") -> tuple:
+    """The live code first; a crash (a traceback) — once more with the stable code of this copy."""
+    live = live_root(pc)
+    start = _size(log_file) if log_file else 0
+    rc, out = caller(args, live)
+    crashed = CRASH in out or (log_file and CRASH in _log_tail(log_file, start))
+    if crashed and os.path.normcase(live) != os.path.normcase(conf.ROOT):
+        log(f"живая версия ({live}) упала на «{' '.join(args[:2])}» — запасная из {conf.ROOT}")
+        rc, out = caller(args, conf.ROOT)
+    return rc, out
+
+
+def run_project(name: str, pc: dict, caller=call) -> None:
+    log_file = os.path.join(conf.PROFILE, "logs", f"{name}.log")
+    log(f"{name}: работа ({open_tasks(name)} открытых задач)")
+    rc, out = jc(["run", name, "--log", log_file], pc, caller, log_file)
+    log(f"{name}: работа закончена, код {rc}" + (f": {out.strip()[-300:]}" if rc and out.strip() else ""))
+
+
+def plan_request(name: str, pc: dict, path: str, caller=call) -> bool:
+    tries_path = os.path.join(backlog_dir(name), ".tries.json")
+    try:
+        with open(tries_path, encoding="utf-8") as f:
+            tries = json.load(f)
+    except (OSError, ValueError):
+        tries = {}
+    base = os.path.basename(path)
+    log(f"{name}: планирую просьбу {base}")
+    rc, out = jc(["plan", name, "--request-file", path], pc, caller)
+    ok = rc == 0 and "черновик" in out
+    if ok:
+        rc, out = jc(["approve", name], pc, caller)
+        ok = rc == 0 and "утверждён" in out
+    if ok:
+        _move(path, "done")
+        tries.pop(base, None)
+        log(f"{name}: просьба {base} спланирована и утверждена")
+    else:
+        tries[base] = tries.get(base, 0) + 1
+        log(f"{name}: просьба {base} не спланирована ({tries[base]}/{MAX_PLAN_TRIES}): {out.strip()[-400:]}")
+        if tries[base] >= MAX_PLAN_TRIES:
+            _move(path, "failed")
+            tries.pop(base, None)
+    os.makedirs(os.path.dirname(tries_path), exist_ok=True)
+    with open(tries_path, "w", encoding="utf-8") as f:
+        json.dump(tries, f, ensure_ascii=False)
+    return ok
+
+
+def control(name: str, pc: dict, caller, done: list) -> bool:
+    """The controlling model's turn, once the live code has one (`jarvis-code control <project>`, built by JARVIS
+    Code itself from the backlog): it decides — brains, retries, plans, models, talks to ChatGPT — and the program's
+    own steps below do the mechanics. No such command yet (argparse: invalid choice) — nothing; it crashed — the
+    stable steps go on anyway."""
+    rc, out = caller(["control", name], live_root(pc))
+    if rc == 2 and "invalid choice" in out:
+        return False
+    if CRASH in out:
+        log(f"{name}: управляющий цикл упал: {out.strip()[-400:]}")
+        done.append(f"{name}:control_crashed")
+        return False                       # the stable steps (backlog too) go on without it
+    log(f"{name}: управляющий цикл, код {rc}: {out.strip()[-300:]}")
+    done.append(f"{name}:control")
+    return True                            # the loop owns the backlog: goals come from it
+
+
+def tick(caller=call, is_online=online) -> list:
+    """One pass over the projects; returns what was done, for the log and the tests."""
+    done = []
+    projects = (config().get("projects") or {})
+    if not projects:
+        return done
+    if not is_online():
+        log("нет сети — следующий заход через 10 минут")
+        return ["offline"]
+    for name, pc in projects.items():
+        controlled = control(name, pc, caller, done)
+        pid = busy(name)
+        if pid:
+            done.append(f"{name}:busy")
+            continue
+        if not open_tasks(name):
+            req = "" if controlled else next_request(name)
+            if not req:
+                done.append(f"{name}:idle")
+                continue
+            if not plan_request(name, pc, req, caller):
+                done.append(f"{name}:plan_failed")
+                continue
+            done.append(f"{name}:planned")
+        run_project(name, pc, caller)
+        done.append(f"{name}:run")
+    return done
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="jarvis_code.autopilot")
+    ap.parse_args(argv)
+    try:
+        log("заход: " + (", ".join(tick()) or "проектов в autopilot.json нет"))
+    except Exception as ex:                       # the scheduler shows nothing: the reason goes to the log
+        log(f"сбой автопилота: {type(ex).__name__}: {ex}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
