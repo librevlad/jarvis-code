@@ -9,7 +9,7 @@ import fnmatch
 import os
 import re
 
-from . import procs
+from . import conf, procs
 
 SECRET_RES = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
@@ -48,12 +48,26 @@ def is_dep_file(path: str) -> bool:
     return name in DEP_FILES or fnmatch.fnmatchcase(name, "requirements*.txt")
 
 
+def journal_lines(text: str) -> list:
+    """Lines with their endings kept, so that a missing final newline or CRLF -> LF counts as a rewrite."""
+    parts = text.split("\n")
+    return [p + "\n" for p in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+
+
+def journal_appended(base: str, head: str) -> bool:
+    """The old lines must be exactly the first lines of the new version: no loss, edit, move or middle insert."""
+    before = journal_lines(base)
+    return journal_lines(head)[:len(before)] == before
+
+
 def g0(task: dict, cfg: dict, ch: dict, owner_before: str, owner_after: str) -> list:
     problems = []
     if not ch["files"]:
         problems.append("изменений нет: исполнитель ничего не сделал")
     allowed = task.get("files") or []
     protected = list(cfg.get("protected") or []) + list(task.get("accept") or [])
+    journals = cfg.get("append_only", conf.DEFAULT_APPEND_ONLY)
+    content = ch.get("content") or {}
     for f in ch["files"]:
         p = f["path"]
         if matches(p, protected):
@@ -62,6 +76,11 @@ def g0(task: dict, cfg: dict, ch: dict, owner_before: str, owner_after: str) -> 
             problems.append(f"файл вне задачи: {p}")
         if is_dep_file(p) and not task.get("allow_deps"):
             problems.append(f"новые зависимости без разрешения задачи: {p}")
+        if matches(p, journals):
+            versions = content.get(p) or {}
+            base, head = versions.get("base"), versions.get("head")
+            if base is not None and (head is None or not journal_appended(base, head)):
+                problems.append(f"журнал переписан задним числом: {p}")
     limits = cfg.get("limits") or {}
     if len(ch["files"]) > int(limits.get("files", 8)):
         problems.append(f"слишком много файлов: {len(ch['files'])} при пределе {limits.get('files')}")

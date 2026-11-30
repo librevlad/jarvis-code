@@ -15,7 +15,7 @@ import subprocess
 from . import conf
 
 IDENT = ["-c", "user.name=JARVIS Code", "-c", "user.email=jarvis-code@localhost", "-c", "core.autocrlf=false",
-         "-c", "core.longpaths=true"]
+         "-c", "core.longpaths=true", "-c", "core.quotePath=false"]   # Cyrillic paths stay readable in git output
 EXCLUDES = (".jc/", "__pycache__/", ".pytest_cache/", "*.pyc")
 
 
@@ -23,14 +23,17 @@ class GitError(RuntimeError):
     pass
 
 
-def git(args, cwd: str, check: bool = True, timeout: int = 180) -> str:
+def git_raw(args, cwd: str, check: bool = True, timeout: int = 180) -> bytes:
     p = subprocess.run(["git", *IDENT, *args], cwd=cwd, capture_output=True, timeout=timeout,
                        creationflags=conf.NO_WINDOW)
-    out = p.stdout.decode("utf-8", "replace")
     if check and p.returncode:
-        err = p.stderr.decode("utf-8", "replace").strip() or out.strip()
+        err = p.stderr.decode("utf-8", "replace").strip() or p.stdout.decode("utf-8", "replace").strip()
         raise GitError(f"git {' '.join(args)}: {err[-800:]}")
-    return out
+    return p.stdout
+
+
+def git(args, cwd: str, check: bool = True, timeout: int = 180) -> str:
+    return git_raw(args, cwd, check, timeout).decode("utf-8", "replace")
 
 
 def head(cwd: str) -> str:
@@ -135,25 +138,49 @@ def commit_all(wt: str, message: str) -> bool:
     return True
 
 
+def _tree_paths(wt: str, rev: str) -> set:
+    """The files present in a revision, used to tell a missing file from an empty one."""
+    return {p.decode("utf-8", "surrogateescape") for p in
+            git_raw(["ls-tree", "-r", "-z", "--name-only", rev], wt).split(b"\0") if p}
+
+
+def _blob(wt: str, rev: str, path: str, present: set) -> str | None:
+    """Full text of rev:path; None only when the path is absent. A failed read raises GitError."""
+    if path not in present:
+        return None
+    return git_raw(["show", f"{rev}:{path}"], wt).decode("utf-8", "surrogateescape")
+
+
 def changes(wt: str, base: str) -> dict:
-    """Facts about the change base..HEAD: files with status, line counts, added lines per file."""
+    """Facts about the change base..HEAD: files with status, line counts, added lines per file and the full
+    text of every changed file in both revisions ("content": path -> {"base": ..., "head": ...}, where None
+    means the file did not exist there, as opposed to an empty text)."""
     files, added_lines = [], {}
-    for line in git(["diff", "--name-status", "-M", base, "HEAD"], wt).splitlines():
-        parts = line.split("\t")
-        if len(parts) >= 2:
-            status = parts[0][:1]
-            for p in parts[1:]:
-                files.append({"status": status, "path": p.replace("\\", "/")})
+    # -z: paths arrive as raw bytes, exactly as git stores them, whatever core.quotePath or the path contains
+    parts = git_raw(["diff", "--name-status", "-z", "-M", base, "HEAD"], wt).split(b"\0")
+    i = 0
+    while i < len(parts) - 1:
+        status = parts[i].decode("utf-8", "surrogateescape")[:1]
+        i += 1
+        for _ in range(2 if status in ("R", "C") else 1):     # rename/copy: old and new paths
+            if i >= len(parts) - 1:
+                break
+            p = parts[i].decode("utf-8", "surrogateescape").replace("\\", "/")
+            if p:
+                files.append({"status": status, "path": p})
+            i += 1
     lines = 0
-    for line in git(["diff", "--numstat", "-M", base, "HEAD"], wt).splitlines():
-        parts = line.split("\t")
-        if len(parts) >= 3:
-            for n in parts[:2]:
-                lines += int(n) if n.isdigit() else 0
+    for rec in git_raw(["diff", "--numstat", "-z", "-M", base, "HEAD"], wt).split(b"\0"):
+        nums = rec.split(b"\t")
+        if len(nums) >= 3:
+            for n in nums[:2]:
+                s = n.decode("ascii", "replace")
+                lines += int(s) if s.isdigit() else 0
     current = None
     for line in git(["diff", "-U0", "--no-color", base, "HEAD"], wt).splitlines():
         if line.startswith("+++ "):
-            current = line[6:] if line.startswith("+++ b/") else None
+            # git adds a TAB after paths with spaces in the +++ header
+            current = line[6:].rstrip("\t") if line.startswith("+++ b/") else None
         elif line.startswith("+") and not line.startswith("+++") and current:
             added_lines.setdefault(current, []).append(line[1:])
     uniq, seen = [], set()
@@ -161,7 +188,10 @@ def changes(wt: str, base: str) -> dict:
         if f["path"] not in seen:
             seen.add(f["path"])
             uniq.append(f)
-    return {"files": uniq, "lines": lines, "added": added_lines}
+    base_tree, head_tree = _tree_paths(wt, base), _tree_paths(wt, "HEAD")
+    content = {f["path"]: {"base": _blob(wt, base, f["path"], base_tree),
+                           "head": _blob(wt, "HEAD", f["path"], head_tree)} for f in uniq}
+    return {"files": uniq, "lines": lines, "added": added_lines, "content": content}
 
 
 def porcelain(repo: str) -> str:
