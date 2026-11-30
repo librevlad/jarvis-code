@@ -1,0 +1,349 @@
+"""Leading a project (RFC §6–§9): the next ready task, an attempt in its own worktree, the gates, merge or rework.
+
+Everything the program decides comes from facts it computed itself: the diff, the gate output, git history. The
+executor's words go only into the attempt's report. A task gets `budget` attempts; the ladder moves along the
+project's model list (same model with feedback, then the next model; the same failure twice — the next model at
+once). After a crash `recover` closes cut attempts, removes their worktrees and continues; a merge that happened
+just before the crash is found in the integration branch's history.
+"""
+from __future__ import annotations
+
+import json
+import os
+
+from . import conf, db, gates, gitops, packet, procs, project, review, runner
+
+DONE = ("accepted", "needs_owner", "waiting_quota", "cancelled")
+NOT_BUDGET = ("interrupted", "quota")
+
+
+class Locked(RuntimeError):
+    pass
+
+
+def lock(name: str) -> str:
+    os.makedirs(conf.LOCK_DIR, exist_ok=True)
+    path = os.path.join(conf.LOCK_DIR, f"{name}.lock")
+    for _ in range(3):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            return path
+        except FileExistsError:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    pid = int(f.read().strip() or 0)
+            except (OSError, ValueError):
+                pid = 0
+            if pid and pid != os.getpid() and procs.pid_alive(pid):
+                raise Locked(f"проект {name} уже ведёт процесс {pid}")
+            try:
+                os.remove(path)                 # the previous owner of the lock is dead
+            except OSError:
+                pass
+    raise Locked(f"не удалось взять замок проекта {name}")
+
+
+def unlock(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def task_dict(row) -> dict:
+    d = dict(row)
+    for k in ("accept", "files", "depends"):
+        d[k] = db.loads(d.get(k), []) or []
+    return d
+
+
+def recover(con, prow, e: dict | None = None, log=print) -> list:
+    notes = []
+    integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"], project.wt_root(prow["name"]))
+    merged = gitops.merged_keys(integ)
+    for t in db.tasks(con, prow["id"]):
+        for a in db.attempts(con, t["id"]):
+            if a["finished"]:
+                continue
+            if a["session"] and e:
+                runner.interrupt(a["session"], e)
+            gitops.remove_worktree(prow["path"], a["worktree"])
+            con.execute("update attempt set finished=?, outcome='interrupted' where id=?", (conf.now(), a["id"]))
+            db.event(con, "interrupted", prow["id"], t["id"], a["id"], n=a["n"])
+            notes.append(f"{t['key']}: попытка {a['n']} прервана сбоем")
+        t = db.task_row(con, t["id"])
+        if t["key"] in merged and t["state"] != "accepted":
+            db.set_state(con, t["id"], "accepted", "слияние было до сбоя — отметка восстановлена по истории git")
+            notes.append(f"{t['key']}: принята (найдено слияние)")
+        elif t["state"] in db.ACTIVE:
+            db.set_state(con, t["id"], "ready", "прервано сбоем, продолжаю")
+        elif t["state"] == "waiting_quota":
+            db.set_state(con, t["id"], "ready", "новый запуск: квоты могли вернуться")
+    for n in notes:
+        log("восстановление: " + n)
+    return notes
+
+
+def next_task(con, prow, only: str | None = None):
+    rows = db.tasks(con, prow["id"])
+    state = {r["key"]: r["state"] for r in rows}
+    for r in rows:
+        if r["state"] not in ("ready", "rework"):
+            continue
+        if only and r["key"] != only:
+            continue
+        if all(state.get(d) == "accepted" for d in db.loads(r["depends"], []) or []):
+            return r
+    return None
+
+
+def choose_model(models: list, hist: list) -> str:
+    """The ladder (RFC §9) over the project's model list."""
+    if not hist:
+        return models[0]
+    last = hist[-1]
+
+    def after(m):
+        i = models.index(m) if m in models else -1
+        return models[(i + 1) % len(models)]
+
+    if last["outcome"] in ("executor_error", "quota"):
+        return after(last["model"])
+    if len(hist) >= 2 and last["signature"] and last["signature"] == hist[-2]["signature"]:
+        return after(last["model"])
+    same = 0
+    for h in reversed(hist):
+        if h["model"] != last["model"]:
+            break
+        same += 1
+    return after(last["model"]) if same >= 2 else last["model"]
+
+
+def pending_tests(con, prow, current_key: str) -> list:
+    """Acceptance tests of the project's other tasks that are not accepted yet."""
+    out = []
+    for r in db.tasks(con, prow["id"]):
+        if r["key"] != current_key and r["state"] != "accepted":
+            out += db.loads(r["accept"], []) or []
+    return out
+
+
+def _finish(con, aid: int, outcome: str, signature: str = "", gates_info: dict | None = None, feedback: str = "",
+            report: str = "", tokens: int = 0, secs: float = 0.0) -> None:
+    con.execute("update attempt set finished=?, outcome=?, signature=?, gates=?, feedback=?, report=?, tokens=?, secs=? "
+                "where id=?", (conf.now(), outcome, signature, json.dumps(gates_info or {}, ensure_ascii=False),
+                               feedback, report[-3000:], tokens, secs, aid))
+
+
+def _after_failure(con, prow, t, models: list, why: str) -> None:
+    fin = db.finished_attempts(con, t["id"])
+    used = [a for a in fin if a["outcome"] not in NOT_BUDGET]
+    recent = fin[-len(models):]
+    if (len(recent) == len(models) and all(a["outcome"] == "quota" for a in recent)
+            and {a["model"] for a in recent} >= set(models)):
+        db.set_state(con, t["id"], "waiting_quota", "у всех моделей кончились квоты или они недоступны")
+        db.event(con, "waiting_quota", prow["id"], t["id"])
+    elif len(used) >= t["budget"]:
+        db.set_state(con, t["id"], "needs_owner", f"после {len(used)} попыток: {why}"[:400])
+        db.event(con, "needs_owner", prow["id"], t["id"], why=why[:1000])
+    else:
+        db.set_state(con, t["id"], "rework", why[:400])
+
+
+def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=print, reviewer=None) -> str:
+    executor = executor or runner.execute
+    task = task_dict(t)
+    hist = [dict(a) for a in db.finished_attempts(con, t["id"])]
+    n = len(db.attempts(con, t["id"])) + 1
+    model = choose_model(cfg["models"], hist)
+    branch = f"jc/{task['key']}-{n}"
+    wt = os.path.join(project.wt_root(prow["name"]), f"{task['key']}-{n}")
+    integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"], project.wt_root(prow["name"]))
+    base = gitops.new_worktree(prow["path"], prow["integration"], wt, branch)
+    cur = con.execute("insert into attempt(task_id, n, model, branch, worktree, base_commit, started) values (?,?,?,?,?,?,?)",
+                      (t["id"], n, model, branch, wt, base, conf.now()))
+    aid = cur.lastrowid
+    db.set_state(con, t["id"], "running", f"попытка {n}, {model}")
+    db.event(con, "attempt", prow["id"], t["id"], aid, n=n, model=model, branch=branch)
+    log(f"{task['key']}: попытка {n}, исполнитель {model}")
+    os.makedirs(os.path.join(wt, ".jc"), exist_ok=True)
+    with open(os.path.join(wt, ".jc", "TASK.md"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(packet.build(task, cfg, wt, hist))
+    guard = cfg.get("guard_owner_checkout", True)
+    owner_before = gitops.porcelain(prow["path"]) if guard else ""
+
+    def on_session(sid):
+        con.execute("update attempt set session=? where id=?", (sid, aid))
+
+    res = executor(wt, packet.message(task), model, f"jc {prow['name']}/{task['key']} #{n}",
+                   int(cfg["timeouts"].get("executor", 1200)), on_session=on_session, e=e)
+    owner_after = gitops.porcelain(prow["path"]) if guard else ""
+    db.event(con, "executor", prow["id"], t["id"], aid, secs=res.get("secs"), tokens=res.get("tokens"),
+             tools=len(res.get("tools") or []), error=(res.get("error") or "")[:500], quota=bool(res.get("quota")))
+    gitops.commit_all(wt, f"jc: {task['key']} попытка {n} ({model})")
+    ch = gitops.changes(wt, base)
+    report = res.get("text") or ""
+    secs = float(res.get("secs") or 0)
+    if res.get("error") and not ch["files"]:
+        outcome = "quota" if res.get("quota") else "executor_error"
+        fb = f"Исполнитель {model} не отработал: {res['error'][:500]}"
+        _finish(con, aid, outcome, outcome, {}, fb, report, int(res.get("tokens") or 0), secs)
+        db.score(con, model, "executor", False, False, True, secs)
+        gitops.remove_worktree(prow["path"], wt)
+        log(f"{task['key']}: {fb}")
+        _after_failure(con, prow, db.task_row(con, t["id"]), cfg["models"], fb)
+        return outcome
+
+    db.set_state(con, t["id"], "verifying", f"попытка {n}: проверки")
+    problems = gates.g0(task, cfg, ch, owner_before, owner_after)
+    info, tail = {"g0": list(problems)}, ""
+    if not problems:
+        p1, tail = gates.g1(cfg, wt)
+        info["g1"] = p1
+        problems += p1
+    pending = pending_tests(con, prow, task["key"])
+    if not problems:
+        p2, tail = gates.g2(task, cfg, wt, pending=pending)
+        info["g2"] = p2
+        problems += p2
+    sig = gates.signature(problems, tail)
+    db.event(con, "gates", prow["id"], t["id"], aid, ok=not problems, problems=problems,
+             files=[f["path"] for f in ch["files"]], lines=ch["lines"])
+    first = not [a for a in hist if a["outcome"] not in NOT_BUDGET]
+    if problems:
+        fb = packet.feedback(problems, tail)
+        _finish(con, aid, "rejected", sig, info, fb, report, int(res.get("tokens") or 0), secs)
+        db.score(con, model, "executor", False, first, False, secs)
+        gitops.remove_worktree(prow["path"], wt)
+        log(f"{task['key']}: не принято — " + "; ".join(problems)[:300])
+        _after_failure(con, prow, db.task_row(con, t["id"]), cfg["models"], "; ".join(problems))
+        return "rejected"
+
+    if cfg.get("review") != "off":
+        # В3 — the second opinion: another model reads the change after the tests passed
+        db.set_state(con, t["id"], "verifying", f"попытка {n}: второе мнение")
+        rv = review.review(task, cfg, wt, base, model, e, asker=reviewer)
+        info["g3"] = {k: rv[k] for k in ("verdict", "model", "fixes", "risks", "error")}
+        db.event(con, "review", prow["id"], t["id"], aid, model=rv["model"], verdict=rv["verdict"],
+                 fixes=rv["fixes"], risks=rv["risks"], error=rv["error"][:500])
+        if rv["model"]:
+            db.score(con, rv["model"], "reviewer", rv["verdict"] == "accept", False, False, 0.0)
+        if rv["verdict"] == "fix":
+            problems = [f"второе мнение ({rv['model']}): исправить"] + [f"{i}) {f}" for i, f in enumerate(rv["fixes"], 1)]
+            fb = packet.feedback(problems, "")
+            _finish(con, aid, "rejected", "review|" + "|".join(sorted(rv["fixes"]))[:200], info, fb, report,
+                    int(res.get("tokens") or 0), secs)
+            db.score(con, model, "executor", False, first, False, secs)
+            gitops.remove_worktree(prow["path"], wt)
+            log(f"{task['key']}: второе мнение {rv['model']} — исправить: " + "; ".join(rv["fixes"])[:300])
+            _after_failure(con, prow, db.task_row(con, t["id"]), cfg["models"], "; ".join(problems))
+            return "rejected"
+        if rv["verdict"] is None:
+            if cfg.get("review") == "required":
+                fb = f"Проверяющие не ответили: {rv['error'][:400]}"
+                _finish(con, aid, "quota", "no_review", info, fb, report, int(res.get("tokens") or 0), secs)
+                gitops.remove_worktree(prow["path"], wt)
+                db.set_state(con, t["id"], "waiting_quota", "второе мнение обязательно, а проверяющие недоступны")
+                log(f"{task['key']}: ждёт — {fb}")
+                return "quota"
+            log(f"{task['key']}: без второго мнения — {rv['error'][:200]}")
+        else:
+            log(f"{task['key']}: второе мнение {rv['model']} — принять"
+                + (f"; риски: {'; '.join(rv['risks'])[:200]}" if rv["risks"] else ""))
+
+    integ_before = gitops.head(integ)
+    ok, merged = gitops.merge(integ, branch, f"jc: принято {task['key']} (попытка {n}, {model})")
+    if not ok:
+        fb = "Слияние с веткой интеграции не удалось:\n" + merged
+        _finish(con, aid, "conflict", "conflict", info, fb, report, int(res.get("tokens") or 0), secs)
+        gitops.remove_worktree(prow["path"], wt)
+        _after_failure(con, prow, db.task_row(con, t["id"]), cfg["models"], "конфликт слияния")
+        return "conflict"
+    if integ_before != base:
+        # the integration branch moved during the attempt: the merged whole must pass the tests too (RFC §8, откат)
+        p_after, tail_after = gates.g2(task, cfg, integ, pending=pending)
+        if p_after:
+            gitops.revert_last_merge(integ, f"jc: откат {task['key']}: после слияния не прошли тесты")
+            fb = packet.feedback(["после слияния с другими задачами " + p for p in p_after], tail_after)
+            _finish(con, aid, "reverted", gates.signature(p_after, tail_after), info, fb, report,
+                    int(res.get("tokens") or 0), secs)
+            db.event(con, "reverted", prow["id"], t["id"], aid)
+            gitops.remove_worktree(prow["path"], wt)
+            _after_failure(con, prow, db.task_row(con, t["id"]), cfg["models"], "откат после слияния")
+            return "reverted"
+    _finish(con, aid, "accepted", "", info, "", report, int(res.get("tokens") or 0), secs)
+    db.score(con, model, "executor", True, first, False, secs)
+    db.event(con, "merged", prow["id"], t["id"], aid, commit=merged, model=model, n=n)
+    gitops.remove_worktree(prow["path"], wt)
+    db.set_state(con, t["id"], "accepted", f"попытка {n}, {model}")
+    log(f"{task['key']}: принято (попытка {n}, {model})")
+    return "accepted"
+
+
+def run(con, name: str, executor=None, only: str | None = None, max_tasks: int | None = None, log=print,
+        reviewer=None) -> dict:
+    prow = db.project(con, name)
+    if not prow:
+        raise ValueError(f"нет проекта {name}")
+    cfg = conf.load_project_config(prow["path"], prow["name"])
+    lk = lock(name)
+    try:
+        e = None
+        if executor is None:
+            e = runner.env(cfg["models"][0])
+            log("сервер OpenCode: " + runner.ensure_service(e))
+        recover(con, prow, e, log)
+        done = 0
+        while True:
+            prow = db.project(con, name)
+            if prow["paused"]:
+                log("проект на паузе")
+                break
+            t = next_task(con, prow, only)
+            if not t:
+                break
+            while True:
+                attempt(con, prow, cfg, t, executor, e, log, reviewer)
+                t = db.task_row(con, t["id"])
+                if t["state"] in DONE or db.project(con, name)["paused"]:
+                    break
+            done += 1
+            if max_tasks and done >= max_tasks:
+                break
+        summary = summarize(con, prow)
+        if cfg["merge"] == "auto" and summary["all_accepted"] and summary["tasks"]:
+            commit = gitops.accept_to_main(prow["path"], prow["base"], prow["integration"])
+            db.event(con, "main", prow["id"], commit=commit, mode="auto")
+            log(f"режим «сама»: {prow['base']} обновлена до {commit[:8]}")
+        elif summary["all_accepted"] and summary["tasks"]:
+            log(f"все задачи приняты; в {prow['base']} — по вашему слову: jarvis-code accept {name}")
+        return summary
+    finally:
+        unlock(lk)
+
+
+def summarize(con, prow) -> dict:
+    rows = db.tasks(con, prow["id"])
+    by = {}
+    for r in rows:
+        by.setdefault(r["state"], []).append(r["key"])
+    return {"tasks": len(rows), "by_state": by, "all_accepted": bool(rows) and all(r["state"] == "accepted" for r in rows)}
+
+
+def accept(con, name: str) -> str:
+    prow = db.project(con, name)
+    commit = gitops.accept_to_main(prow["path"], prow["base"], prow["integration"])
+    db.event(con, "main", prow["id"], commit=commit, mode="owner")
+    return commit
+
+
+def retry(con, name: str, key: str, extra: int = 2) -> None:
+    prow = db.project(con, name)
+    row = con.execute("select * from task where project_id=? and key=?", (prow["id"], key)).fetchone()
+    if not row:
+        raise ValueError(f"нет задачи {key}")
+    used = len([a for a in db.finished_attempts(con, row["id"]) if a["outcome"] not in NOT_BUDGET])
+    con.execute("update task set budget=? where id=?", (used + extra, row["id"]))
+    db.set_state(con, row["id"], "ready", f"владелец дал ещё {extra} попытки")

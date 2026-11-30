@@ -1,0 +1,382 @@
+"""JARVIS Code without OpenCode: a fake executor writes files, the real git, gates and SQLite do the rest."""
+import os
+import sqlite3
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from jarvis_code import conf, db, gates, gitops, orchestrator, project, review  # noqa: E402
+
+ACCEPT_VERDICT = "ВЕРДИКТ: принять\nИСПРАВИТЬ:\nнет\nРИСКИ:\nнет\n"
+
+ACCEPT = {
+    "tests/acceptance/test_add.py": "from calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+    "tests/acceptance/test_mul.py": "from calc import mul\n\n\ndef test_mul():\n    assert mul(2, 3) == 6\n",
+}
+GOOD_ADD = "def add(a, b):\n    return a + b\n"
+GOOD_MUL = "def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n"
+BAD_ADD = "def add(a, b):\n    return a - b\n"
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    prof = tmp_path / "profile"
+    monkeypatch.setattr(conf, "PROFILE", str(prof))
+    monkeypatch.setattr(conf, "DB_PATH", str(prof / "jc.db"))
+    monkeypatch.setattr(conf, "WT_DIR", str(prof / "wt"))
+    monkeypatch.setattr(conf, "LOCK_DIR", str(prof / "locks"))
+    monkeypatch.setattr(conf, "DEFAULT_MODELS", ["m1", "m2", "m3"])
+    monkeypatch.setattr(conf, "DEFAULT_REVIEWERS", ["r1/x", "r2/y"])
+    # no real router or OpenCode in tests: by default every second opinion says "принять"
+    monkeypatch.setattr(review, "ask", lambda *a, **k: ACCEPT_VERDICT)
+    con = db.connect(str(prof / "jc.db"))
+    yield con, tmp_path
+    con.close()
+
+
+def make(con, tmp_path, tasks, merge="owner", accept=None):
+    p = project.create(con, "demo", "калькулятор", str(tmp_path / "demo"), merge)
+    row = db.project(con, "demo")
+    if accept is None:                              # the plan carries the acceptance tests of its own tasks
+        wanted = {a for t in tasks for a in t.get("accept", [])}
+        accept = {k: v for k, v in ACCEPT.items() if k in wanted}
+    project.import_plan(con, row, {"acceptance_files": accept, "tasks": tasks})
+    return db.project(con, "demo")
+
+
+ADD = {"key": "add", "title": "сложение", "goal": "add(a, b)", "files": ["calc.py"],
+       "accept": ["tests/acceptance/test_add.py"]}
+MUL = {"key": "mul", "title": "умножение", "goal": "mul(a, b)", "files": ["calc.py"],
+       "accept": ["tests/acceptance/test_mul.py"], "depends": ["add"]}
+
+
+class Fake:
+    """Writes the given files into the worktree; records which models were asked."""
+
+    def __init__(self, *plans):
+        self.plans = list(plans)
+        self.models = []
+
+    def __call__(self, wt, message, model, title, timeout, on_session=None, e=None):
+        self.models.append(model)
+        assert os.path.exists(os.path.join(wt, ".jc", "TASK.md"))
+        if on_session:
+            on_session(f"ses_{len(self.models)}")
+        plan = self.plans.pop(0) if len(self.plans) > 1 else self.plans[0]
+        res = {"session": f"ses_{len(self.models)}", "text": "СДЕЛАНО: ок", "tools": [], "tokens": 10, "rc": 0,
+               "error": "", "timed_out": False, "finished": True, "secs": 0.1, "model": model, "quota": False}
+        if isinstance(plan, dict) and "error" in plan:
+            res.update(error=plan["error"], quota=plan.get("quota", False), finished=False)
+            return res
+        for rel, text in (plan or {}).items():
+            full = rel if os.path.isabs(rel) else os.path.join(wt, *rel.split("/"))
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as f:
+                f.write(text)
+        return res
+
+
+def states(con, name="demo"):
+    p = db.project(con, name)
+    return {t["key"]: t["state"] for t in db.tasks(con, p["id"])}
+
+
+def test_happy_path_merges_into_integration_and_waits_for_owner(env):
+    con, tmp = env
+    p = make(con, tmp, [ADD, MUL])
+    fake = Fake({"calc.py": GOOD_ADD}, {"calc.py": GOOD_MUL})
+    s = orchestrator.run(con, "demo", executor=fake, log=lambda *_: None)
+    assert s["all_accepted"] and states(con) == {"add": "accepted", "mul": "accepted"}
+    integ = os.path.join(conf.WT_DIR, "demo", "_integration")
+    assert gitops.merged_keys(integ) == {"add", "mul"}
+    # owner mode: his main branch is untouched until he says so
+    assert not os.path.exists(os.path.join(p["path"], "calc.py"))
+    orchestrator.accept(con, "demo")
+    assert os.path.exists(os.path.join(p["path"], "calc.py"))
+    # attempt worktrees are gone, only the integration one stays
+    assert sorted(os.listdir(os.path.join(conf.WT_DIR, "demo"))) == ["_integration"]
+
+
+def test_auto_mode_moves_main_itself(env):
+    con, tmp = env
+    p = make(con, tmp, [ADD], merge="auto", accept={"tests/acceptance/test_add.py": ACCEPT["tests/acceptance/test_add.py"]})
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_ADD}), log=lambda *_: None)
+    assert os.path.exists(os.path.join(p["path"], "calc.py"))
+
+
+def test_changed_acceptance_test_is_rejected_whatever_the_tests_say(env):
+    con, tmp = env
+    make(con, tmp, [dict(ADD, budget=1)])
+    cheat = {"calc.py": BAD_ADD, "tests/acceptance/test_add.py": "def test_add():\n    assert True\n"}
+    orchestrator.run(con, "demo", executor=Fake(cheat), log=lambda *_: None)
+    assert states(con)["add"] == "needs_owner"
+    a = db.attempts(con, db.tasks(con, db.project(con, "demo")["id"])[0]["id"])[0]
+    assert "защищённый" in a["feedback"] and a["outcome"] == "rejected"
+
+
+def test_out_of_scope_file_secret_and_dependency_are_caught(env):
+    con, tmp = env
+    make(con, tmp, [dict(ADD, budget=1)])
+    plan = {"calc.py": GOOD_ADD + 'API_KEY = "sk-abcdefghijklmnopqrstuvwxyz123456"\n', "extra.py": "x = 1\n",
+            "requirements.txt": "requests\n"}
+    orchestrator.run(con, "demo", executor=Fake(plan), log=lambda *_: None)
+    fb = db.attempts(con, db.tasks(con, db.project(con, "demo")["id"])[0]["id"])[0]["feedback"]
+    assert "вне задачи: extra.py" in fb and "ключ или пароль" in fb and "зависимости" in fb
+
+
+def test_write_into_owner_checkout_is_caught(env):
+    con, tmp = env
+    p = make(con, tmp, [dict(ADD, budget=1)])
+    stray = os.path.join(p["path"], "stray.txt")
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_ADD, stray: "oops"}), log=lambda *_: None)
+    fb = db.attempts(con, db.tasks(con, db.project(con, "demo")["id"])[0]["id"])[0]["feedback"]
+    assert "папка проекта владельца" in fb
+
+
+def test_ladder_switches_models_and_hands_over_after_budget(env):
+    con, tmp = env
+    make(con, tmp, [ADD])
+    fake = Fake({"calc.py": BAD_ADD})
+    orchestrator.run(con, "demo", executor=fake, log=lambda *_: None)
+    assert fake.models == ["m1", "m1", "m2"]                    # same model with feedback, then the next one
+    t = db.tasks(con, db.project(con, "demo")["id"])[0]
+    assert t["state"] == "needs_owner" and "после 3 попыток" in t["why"]
+    assert all(a["feedback"] for a in db.attempts(con, t["id"]))   # every refusal says why, for the next attempt
+
+
+def test_second_attempt_sees_why_the_first_failed(env, monkeypatch):
+    con, tmp = env
+    make(con, tmp, [ADD])
+    seen = []
+
+    class Peek(Fake):
+        def __call__(self, wt, *a, **k):
+            with open(os.path.join(wt, ".jc", "TASK.md"), encoding="utf-8") as f:
+                seen.append(f.read())
+            return super().__call__(wt, *a, **k)
+
+    orchestrator.run(con, "demo", executor=Peek({"calc.py": BAD_ADD}, {"calc.py": GOOD_ADD}), log=lambda *_: None)
+    assert states(con)["add"] == "accepted"
+    assert "Прошлые попытки" not in seen[0] and "тесты не прошли" in seen[1]
+
+
+def test_quota_errors_do_not_burn_the_budget_and_park_the_task(env):
+    con, tmp = env
+    make(con, tmp, [ADD])
+    fake = Fake({"error": "429 Too Many Requests", "quota": True})
+    orchestrator.run(con, "demo", executor=fake, log=lambda *_: None)
+    assert fake.models == ["m1", "m2", "m3"] and states(con)["add"] == "waiting_quota"
+    # a new run tries again: quotas may be back
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_ADD}), log=lambda *_: None)
+    assert states(con)["add"] == "accepted"
+
+
+def test_dependent_task_waits_for_its_dependency(env):
+    con, tmp = env
+    make(con, tmp, [dict(ADD, budget=1), MUL])
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": BAD_ADD}), log=lambda *_: None)
+    assert states(con) == {"add": "needs_owner", "mul": "ready"}
+
+
+def test_recovery_closes_a_cut_attempt_and_finds_a_merge_made_before_the_crash(env):
+    con, tmp = env
+    p = make(con, tmp, [ADD, MUL])
+    t_add, t_mul = db.tasks(con, p["id"])
+    integ = gitops.ensure_integration(p["path"], p["base"], p["integration"], project.wt_root("demo"))
+    # 1) "add" was merged, then the process died before writing the state
+    wt = os.path.join(project.wt_root("demo"), "add-1")
+    base = gitops.new_worktree(p["path"], p["integration"], wt, "jc/add-1")
+    with open(os.path.join(wt, "calc.py"), "w", encoding="utf-8") as f:
+        f.write(GOOD_ADD)
+    gitops.commit_all(wt, "x")
+    gitops.merge(integ, "jc/add-1", "jc: принято add (попытка 1, m1)")
+    con.execute("insert into attempt(task_id, n, model, branch, worktree, base_commit, started) values (?,?,?,?,?,?,?)",
+                (t_add["id"], 1, "m1", "jc/add-1", wt, base, conf.now()))
+    db.set_state(con, t_add["id"], "verifying")
+    # 2) "mul" was cut in the middle of the executor's work
+    wt2 = os.path.join(project.wt_root("demo"), "mul-1")
+    base2 = gitops.new_worktree(p["path"], p["integration"], wt2, "jc/mul-1")
+    con.execute("insert into attempt(task_id, n, model, branch, worktree, base_commit, started) values (?,?,?,?,?,?,?)",
+                (t_mul["id"], 1, "m1", "jc/mul-1", wt2, base2, conf.now()))
+    db.set_state(con, t_mul["id"], "running")
+    notes = orchestrator.recover(con, p, None, log=lambda *_: None)
+    assert states(con) == {"add": "accepted", "mul": "ready"} and not os.path.exists(wt2) and len(notes) == 3
+    fake = Fake({"calc.py": GOOD_MUL})
+    orchestrator.run(con, "demo", executor=fake, log=lambda *_: None)
+    assert states(con)["mul"] == "accepted" and fake.models == ["m1"]
+    # the cut attempt did not count: the next attempt is number 2 and it was the first that counts
+    att = db.attempts(con, t_mul["id"])
+    assert [a["outcome"] for a in att] == ["interrupted", "accepted"]
+
+
+def test_existing_shared_repo_keeps_settings_in_profile_and_tolerates_other_sessions(env):
+    con, tmp = env
+    repo = tmp / "shared"
+    repo.mkdir()
+    gitops.git(["init", "-q", "-b", "work"], str(repo))
+    (repo / "README.md").write_text("x", encoding="utf-8")
+    gitops.git(["add", "-A"], str(repo))
+    gitops.git(["commit", "-q", "-m", "init"], str(repo))
+    p = project.init_existing(con, "shared", str(repo), test=None, shared=True)
+    assert p["base"] == "work" and not (repo / conf.PROJECT_FILE).exists()
+    assert os.path.exists(conf.profile_config_path("shared"))
+    row = db.project(con, "shared")
+    project.import_plan(con, row, {"acceptance_files": {"tests/acceptance/test_add.py": ACCEPT["tests/acceptance/test_add.py"]},
+                                   "tasks": [dict(ADD, budget=1)]})
+    other_session = str(repo / "someone_elses_work.txt")       # another session writes there at the same time
+    orchestrator.run(con, "shared", executor=Fake({"calc.py": GOOD_ADD, other_session: "x"}), log=lambda *_: None)
+    assert states(con, "shared")["add"] == "accepted"
+
+
+FAKE_OC = r'''
+import json, sys
+sid = "ses_fake123"
+print(json.dumps({"type": "step_start", "sessionID": sid, "part": {}}), flush=True)
+for i in range(3000):          # ~0.5 MB: more than a pipe buffer holds
+    print(json.dumps({"type": "tool_use", "sessionID": sid, "part": {"tool": "read", "pad": "x" * 150}}))
+print(json.dumps({"type": "text", "sessionID": sid, "part": {"text": "СДЕЛАНО: ок"}}))
+print(json.dumps({"type": "step_finish", "sessionID": sid, "part": {"reason": "stop", "tokens": {"input": 5, "output": 2}}}))
+'''
+
+
+def test_runner_drains_a_big_stream_and_reports_the_session_in_the_callers_thread(env, monkeypatch, tmp_path):
+    from jarvis_code import runner
+    script = tmp_path / "fake_oc.py"
+    script.write_text(FAKE_OC, encoding="utf-8")
+    bat = tmp_path / "fake_oc.bat"
+    bat.write_text(f'@"{sys.executable}" "{script}" %*\n', encoding="utf-8")
+    monkeypatch.setattr(conf, "OPENCODE", str(bat))
+    con, _ = env
+    con.execute("create table seen(sid text)")
+
+    def on_session(sid):                     # sqlite refuses calls from another thread: this proves the thread
+        con.execute("insert into seen values (?)", (sid,))
+
+    res = runner.execute(str(tmp_path), "m", "model/x", "t", timeout=120, on_session=on_session, e=dict(os.environ))
+    assert res["finished"] and not res["error"] and res["session"] == "ses_fake123"
+    assert len(res["tools"]) == 3000 and res["text"] == "СДЕЛАНО: ок"
+    assert con.execute("select sid from seen").fetchall()[0][0] == "ses_fake123"
+
+
+def test_second_opinion_sends_the_task_back_with_its_list(env):
+    con, tmp = env
+    make(con, tmp, [ADD])
+    answers = iter(["ВЕРДИКТ: исправить\nИСПРАВИТЬ:\n1) calc.py:2 — add не проверяет типы — добавить проверку\nРИСКИ:\nнет",
+                    ACCEPT_VERDICT])
+    asked = []
+
+    def asker(model, prompt, wt, timeout, e, privacy):
+        asked.append((model, prompt))
+        return next(answers)
+
+    seen = []
+
+    class Peek(Fake):
+        def __call__(self, wt, *a, **k):
+            with open(os.path.join(wt, ".jc", "TASK.md"), encoding="utf-8") as f:
+                seen.append(f.read())
+            return super().__call__(wt, *a, **k)
+
+    orchestrator.run(con, "demo", executor=Peek({"calc.py": GOOD_ADD}), log=lambda *_: None, reviewer=asker)
+    assert states(con)["add"] == "accepted"
+    assert "add не проверяет типы" in seen[1]                 # the reviewer's point reached the next attempt
+    assert asked[0][0] == "r1/x" and "```diff" in asked[0][1] and "test_add" in asked[0][1]
+    t = db.tasks(con, db.project(con, "demo")["id"])[0]
+    assert [a["outcome"] for a in db.attempts(con, t["id"])] == ["rejected", "accepted"]
+
+
+def test_second_opinion_reasks_then_falls_back_and_never_blocks_in_best_effort(env):
+    con, tmp = env
+    make(con, tmp, [ADD])
+    asked = []
+
+    def asker(model, *a):
+        asked.append(model)
+        if model == "r1/x":
+            return "Всё хорошо, мне нравится."                # not in the format, twice
+        raise OSError("router down")
+
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_ADD}), log=lambda *_: None, reviewer=asker)
+    assert asked == ["r1/x", "r1/x", "r2/y"] and states(con)["add"] == "accepted"
+    ev = con.execute("select data from event where kind='review'").fetchone()["data"]
+    assert '"verdict": null' in ev and "router down" in ev
+
+
+def test_required_second_opinion_waits_without_burning_attempts(env):
+    con, tmp = env
+    p = make(con, tmp, [ADD])
+    with open(os.path.join(p["path"], conf.PROJECT_FILE), encoding="utf-8") as f:
+        cfg = __import__("json").load(f)
+    cfg["review"] = "required"
+    with open(os.path.join(p["path"], conf.PROJECT_FILE), "w", encoding="utf-8") as f:
+        __import__("json").dump(cfg, f)
+
+    def down(*a):
+        raise OSError("router down")
+
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_ADD}), log=lambda *_: None, reviewer=down)
+    t = db.tasks(con, p["id"])[0]
+    assert t["state"] == "waiting_quota" and len(db.finished_attempts(con, t["id"])) == 1
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_ADD}), log=lambda *_: None)   # reviewer back
+    assert states(con)["add"] == "accepted"
+
+
+def test_review_parse_and_candidates():
+    v = review.parse("**ВЕРДИКТ:** исправить\nИСПРАВИТЬ:\n1) a.py:3 — ошибка — так\n2. b.py — ещё\nРИСКИ:\n- медленно\n")
+    assert v["verdict"] == "fix" and len(v["fixes"]) == 2 and v["risks"] == ["медленно"]
+    assert review.parse("ВЕРДИКТ: исправить\nИСПРАВИТЬ:\nнет\n")["verdict"] is None    # no concrete item — unusable
+    assert review.parse(ACCEPT_VERDICT) == {"verdict": "accept", "fixes": [], "risks": []}
+    assert review.parse("просто текст")["verdict"] is None
+    assert review.candidates(["swarm/smart", "opencode/a", "opencode/big-pickle"], "opencode/big-pickle") == \
+        ["swarm/smart", "opencode/a"]
+    assert review.candidates(["swarm/smart", "opencode/a"], "swarm/fast") == ["opencode/a", "swarm/smart"]
+
+
+def test_journal_is_append_only(env):
+    con, tmp = env
+    make(con, tmp, [ADD])
+    with pytest.raises(sqlite3.DatabaseError):
+        con.execute("update event set kind='x'")
+    with pytest.raises(sqlite3.DatabaseError):
+        con.execute("delete from event")
+
+
+def test_lock_refuses_a_second_live_runner(env, monkeypatch):
+    con, tmp = env
+    path = orchestrator.lock("demo")
+    monkeypatch.setattr(os, "getpid", lambda: 999999)          # pretend to be another process
+    with pytest.raises(orchestrator.Locked):
+        orchestrator.lock("demo")
+    monkeypatch.undo()
+    orchestrator.unlock(path)
+
+
+def test_plan_is_validated(env):
+    con, tmp = env
+    project.create(con, "demo", "x", str(tmp / "demo"))
+    row = db.project(con, "demo")
+    with pytest.raises(ValueError, match="цикл"):
+        project.import_plan(con, row, {"tasks": [{"key": "a", "depends": ["b"]}, {"key": "b", "depends": ["a"]}]})
+    with pytest.raises(ValueError, match="вне tests/acceptance"):
+        project.import_plan(con, row, {"acceptance_files": {"calc.py": "x"}, "tasks": [{"key": "a"}]})
+
+
+def test_choose_model_ladder():
+    h = lambda m, o="rejected", s="x": {"model": m, "outcome": o, "signature": s}
+    ms = ["a", "b", "c"]
+    assert orchestrator.choose_model(ms, []) == "a"
+    assert orchestrator.choose_model(ms, [h("a", s="1")]) == "a"
+    assert orchestrator.choose_model(ms, [h("a", s="1"), h("a", s="2")]) == "b"
+    assert orchestrator.choose_model(ms, [h("b", s="1"), h("b", s="1")]) == "c"
+    assert orchestrator.choose_model(ms, [h("a", "quota")]) == "b"
+    assert orchestrator.choose_model(ms, [h("c", "executor_error")]) == "a"
+
+
+def test_gate_patterns():
+    assert gates.matches("tests/acceptance/x/test_a.py", ["tests/acceptance/**"])
+    assert gates.matches("./AGENTS.md", ["AGENTS.md"])
+    assert not gates.matches("src/a.py", ["tests/acceptance/**"])
+    assert gates.is_dep_file("sub/requirements-dev.txt") and gates.is_dep_file("package.json")
+    assert gates.signature(["тесты не прошли"], "FAILED tests/acceptance/test_add.py::test_add - x") == \
+        "тесты не прошли|tests/acceptance/test_add.py::test_add"
