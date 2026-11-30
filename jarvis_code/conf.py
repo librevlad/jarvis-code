@@ -67,6 +67,8 @@ def modal_account() -> dict | None:
 DEFAULT_REVIEWERS = ["swarm/smart", "opencode/deepseek-v4.1-flash-free", "opencode/big-pickle"]
 REVIEW_MODES = ("best_effort", "required", "off")   # best_effort: nobody answered — accepted, marked "без второго мнения"
 DEFAULT_PROTECTED = ["AGENTS.md", PROJECT_FILE, "tests/acceptance/**", ".github/**", ".gitignore"]
+# Journals may only be appended to: an explicit list in the project config replaces this, [] turns the check off.
+DEFAULT_APPEND_ONLY = ["**/HANDOFF.md", "**/*.jsonl", "**/Отчёты*.md", "docs/journal/**"]
 DEFAULT_LIMITS = {"files": 8, "lines": 400}            # a task may set its own in the plan ("limits")
 DEFAULT_BUDGET = 4                                     # attempts per task, whatever the models
 DEFAULT_PER_MODEL = 2                                  # attempts one model may spend on one task
@@ -99,8 +101,9 @@ def default_project_config() -> dict:
     # guard_owner_checkout: a write into the owner's checkout rejects the attempt. Off for a shared repository
     # where other sessions edit the same folder at the same time (local-ai), or every attempt would be refused.
     return {"test": test, "build": [], "protected": list(DEFAULT_PROTECTED), "limits": dict(DEFAULT_LIMITS),
-            "models": list(DEFAULT_MODELS), "timeouts": dict(DEFAULT_TIMEOUTS), "merge": "owner",
-            "guard_owner_checkout": True, "review": "best_effort", "reviewers": list(DEFAULT_REVIEWERS)}
+            "append_only": list(DEFAULT_APPEND_ONLY), "models": list(DEFAULT_MODELS),
+            "timeouts": dict(DEFAULT_TIMEOUTS), "merge": "owner", "guard_owner_checkout": True,
+            "review": "best_effort", "reviewers": list(DEFAULT_REVIEWERS)}
 
 
 def profile_config_path(name: str) -> str:
