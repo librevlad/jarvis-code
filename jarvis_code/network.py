@@ -35,8 +35,10 @@ import zipfile
 
 from . import conf, gitops
 
-PORT = 18400
-ONLINE_SECS = 90            # a hello within this time — the worker is on the line
+PORT = 18400                # what the workers see in the tailnet (tailscale serve)
+LOCAL_PORT = 18401          # where the service listens, 127.0.0.1 only: on Windows the tailnet listener of
+                            # `tailscale serve` takes the same port number for every address (30.11: WinError 10048)
+ONLINE_SECS = 90           # a hello within this time — the worker is on the line
 CLAIM_WAIT = 600            # a lease nobody took in 10 minutes — the worker is gone
 SILENT = 300                # a taken lease without progress for 5 minutes — the worker is gone
 KIT = ["jarvis_code", "opencode-glm.AGENTS.md"]
@@ -322,14 +324,14 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def serve(port: int | None = None, host: str = "127.0.0.1") -> None:
-    port = port or int(config().get("port") or PORT)
+    port = port or int(config().get("local_port") or LOCAL_PORT)
     Server((host, port), Handler).serve_forever()
 
 
 def up(port: int | None = None) -> bool:
     import urllib.error
     import urllib.request
-    port = port or int(config().get("port") or PORT)
+    port = port or int(config().get("local_port") or LOCAL_PORT)
     try:
         urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/code", timeout=3)
     except urllib.error.HTTPError as ex:

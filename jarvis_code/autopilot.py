@@ -143,15 +143,16 @@ def network_tick(projects: dict, spawner, done: list) -> None:
     if not workers:
         return
     port = int(network.config().get("port") or network.PORT)
-    if not network.up(port):
+    local = int(network.config().get("local_port") or network.LOCAL_PORT)
+    if not network.up(local):
         spawner(["network", "serve"], conf.ROOT)
         done.append("network_started")
-        log(f"сервис JARVIS Network не отвечал — запущен (порт {port})")
+        log(f"сервис JARVIS Network не отвечал — запущен (127.0.0.1:{local}, в сети — порт {port})")
     try:
         st = subprocess.run(["tailscale", "serve", "status"], capture_output=True, text=True, timeout=20,
                             creationflags=conf.NO_WINDOW).stdout
-        if f":{port}" not in st:
-            out = subprocess.run(["tailscale", "serve", "--bg", "--tcp", str(port), f"tcp://127.0.0.1:{port}"],
+        if f"127.0.0.1:{local}" not in st:
+            out = subprocess.run(["tailscale", "serve", "--bg", "--tcp", str(port), f"tcp://127.0.0.1:{local}"],
                                  capture_output=True, text=True, timeout=30, creationflags=conf.NO_WINDOW)
             log(f"tailscale serve для порта {port}: код {out.returncode} {(out.stdout + out.stderr).strip()[:200]}")
     except (OSError, subprocess.TimeoutExpired) as ex:
