@@ -149,12 +149,24 @@ def choose_model(models: list, hist: list, per_model: int = conf.DEFAULT_PER_MOD
 
 
 def pending_tests(con, prow, current_key: str) -> list:
-    """Acceptance tests of the project's other tasks that are not accepted yet."""
-    out = []
+    """Acceptance tests of the project's other tasks that are not accepted yet, except this task's own ones.
+
+    A test file may belong to several tasks: a cancelled parent still lists the test that the split moved to
+    its last part, and two ready tasks may share one file. The current task must run its own acceptance test,
+    otherwise the gate would silently ignore it and could accept broken work; the same file remains pending
+    for the other tasks. Paths are compared after `gates.norm` (the separators differ) and keep a stable order
+    without duplicates, so other tasks' unique files are never lost.
+    """
+    own = set()
+    pending = []
     for r in db.tasks(con, prow["id"]):
-        if r["key"] != current_key and r["state"] != "accepted":
-            out += db.loads(r["accept"], []) or []
-    return out
+        for a in db.loads(r["accept"], []) or []:
+            path = gates.norm(a)
+            if r["key"] == current_key:
+                own.add(path)
+            elif path not in pending:
+                pending.append(path)
+    return [p for p in pending if p not in own]
 
 
 def _finish(con, aid: int, outcome: str, signature: str = "", gates_info: dict | None = None, feedback: str = "",
