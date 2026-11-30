@@ -429,7 +429,8 @@ def status_lines() -> list:
         st = state(wid)
         seen = int(time.time() - float(st.get("seen", 0))) if st else None
         caps = st.get("caps") or {}
-        mark = ("на паузе" if st.get("paused") else "на связи") if seen is not None and seen < ONLINE_SECS else \
+        mark = ("на паузе" if st.get("paused") else "на связи, выполняет задачу" if st.get("busy") else "на связи") \
+            if seen is not None and seen < ONLINE_SECS else \
             ("не подключался" if seen is None else f"не на связи {seen // 60} мин")
         out.append(f"{wid} ({w.get('name')}, {w.get('owner')}): {mark}; модели {', '.join(caps.get('models') or [])}; "
                    f"{caps.get('cpu', '?')} ядер, {caps.get('ram_gb', '?')} ГБ, {caps.get('gpu') or 'без GPU'}; "
