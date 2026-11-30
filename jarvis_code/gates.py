@@ -9,6 +9,9 @@ import ast
 import fnmatch
 import os
 import re
+import sys
+import uuid
+import xml.etree.ElementTree as ET
 
 from . import conf, procs
 
@@ -325,6 +328,11 @@ def _import_patch_problems(ch: dict) -> list:
     return sorted(set(found))
 
 
+def python_of(cfg: dict) -> str:
+    m = re.match(r'\s*(".*?"|\S+)\s+-m\s+pytest', cfg.get("test") or "")
+    return m.group(1) if m else ""
+
+
 def g0(task: dict, cfg: dict, ch: dict, owner_before: str, owner_after: str) -> list:
     problems = []
     if not ch["files"]:
@@ -397,7 +405,127 @@ def g2(task: dict, cfg: dict, wt: str, env: dict | None = None, pending: list | 
     rc, out = procs.run(cmd, cwd=wt, timeout=int((cfg.get("timeouts") or {}).get("test", 900)), env=env, shell=True)
     if rc != 0:
         problems.append("тесты не прошли" if rc is not None else "тесты не уложились во время")
+    # Приёмочные файлы проверяются отдельно: отдельный прогон pytest на каждый файл,
+    # без --ignore и прочих фильтров общей команды.
+    if "pytest" in cmd:
+        timeout = int((cfg.get("timeouts") or {}).get("test", 900))
+        py = python_of(cfg) or sys.executable
+        if isinstance(py, str) and len(py) >= 2 and py[0] == py[-1] and py[0] in "\"'":
+            py = py[1:-1]
+        for f in task.get("accept") or []:
+            path = os.path.join(wt, f)
+            if not os.path.exists(path):
+                continue
+            res = acceptance_outcomes(py, [f], wt, timeout, env=env)
+            if res["collection_errors"]:
+                for ce in res["collection_errors"]:
+                    problems.append(f"ошибка сбора приёмочного теста {f}: {ce['message']}")
+                continue
+            tests = res["tests"]
+            if not tests:
+                problems.append(f"приёмочный тест не дал тестов: {f}")
+                continue
+            for t in tests:
+                if t["outcome"] == "passed":
+                    continue
+                if t["outcome"] == "skipped":
+                    problems.append(f"приёмочный тест не выполнен (пропущен): {f}::{t['name']}")
+                elif t["outcome"] == "error":
+                    problems.append(f"приёмочный тест не пройден (ошибка): {f}::{t['name']}: {t['message']}")
+                else:
+                    problems.append(f"приёмочный тест не пройден: {f}::{t['name']}: {t['message']}")
     return problems, last_lines(out) if rc != 0 else last_lines(out, 5)
+
+
+def acceptance_outcomes(python: str, files: list, cwd: str, timeout: int, env: dict | None = None) -> dict:
+    """Запускает <python> -m pytest <files> -q -p no:cacheprovider --junitxml=<cwd>/.jc/<уникальный>.xml
+    и разбирает отчёт стандартной библиотекой.
+
+    Пути и интерпретатор передаются безопасно (списком аргументов, без оболочки), поэтому пробелы в них
+    не ломают запуск. Команда собирается самостоятельно: не наследует --ignore и фильтры общей команды.
+    Разбирает вложенность testsuites/testcase, параметризованные тесты, методы классов, ошибки
+    setup/teardown и ошибки сбора отдельно. Файл определяется из атрибута file (xunit1) или, если его
+    нет (стандартный xunit2), из classname/имени модуля относительно списка файлов.
+    Отсутствующий, повреждённый или неполный отчёт не считается успехом. Отчёт удаляется в finally,
+    включая тайм-аут и ошибку разбора.
+
+    Возвращает {'tests': [...], 'rc': int|None, 'tail': str, 'collection_errors': [...]}
+    где у теста name, outcome (passed/failed/skipped/error), file, message.
+    """
+    cwd_abs = os.path.abspath(cwd)
+    jc_dir = os.path.join(cwd_abs, ".jc")
+    os.makedirs(jc_dir, exist_ok=True)
+    report = os.path.join(jc_dir, "acceptance-" + uuid.uuid4().hex + ".xml")
+
+    interpreter = python
+    if isinstance(interpreter, str) and len(interpreter) >= 2 and interpreter[0] == interpreter[-1] and interpreter[0] in "\"'":
+        interpreter = interpreter[1:-1]
+    argv = [interpreter, "-m", "pytest"] + [norm(f) for f in files] + [
+        "-q", "-p", "no:cacheprovider", "--junitxml=" + report,
+    ]
+    run_env = dict(env or os.environ)
+    rc, out = procs.run(argv, cwd=cwd_abs, timeout=timeout, env=run_env)
+
+    tests = []
+    collection_errors = []
+    try:
+        root = ET.parse(report).getroot()
+    except (OSError, ET.ParseError, ValueError):
+        # отсутствующий/повреждённый/неполный отчёт — не успех
+        return {"tests": [], "rc": rc, "tail": out, "collection_errors": []}
+    finally:
+        try:
+            os.remove(report)
+        except OSError:
+            pass
+
+    modules = {}
+    for f in files:
+        m = norm(f)
+        if m.endswith(".py"):
+            modules[m[:-3].replace("/", ".").replace("\\", ".")] = f
+
+    def file_for(case):
+        file_attr = case.get("file")
+        if file_attr:
+            return norm(file_attr)
+        key = case.get("classname") or case.get("name") or ""
+        for module, f in modules.items():
+            if key == module or key.startswith(module + "."):
+                return f
+        if key:
+            return key.replace(".", "/") + ".py"
+        return ""
+
+    def message_of(child):
+        if child is None:
+            return ""
+        return (child.get("message") or "") or (child.text or "").strip()
+
+    for case in root.iter("testcase"):
+        name = case.get("name") or ""
+        fail = case.find("failure")
+        err = case.find("error")
+        skip = case.find("skipped")
+        if err is not None and (err.get("message") or "").strip() == "collection failure":
+            collection_errors.append({"file": file_for(case), "message": (err.text or "").strip() or message_of(err)})
+            continue
+        if fail is not None:
+            outcome = "failed"
+        elif err is not None:
+            outcome = "error"
+        elif skip is not None:
+            outcome = "skipped"
+        else:
+            outcome = "passed"
+        child = fail if fail is not None else (err if err is not None else skip)
+        tests.append({
+            "name": name,
+            "outcome": outcome,
+            "file": file_for(case),
+            "message": message_of(child),
+        })
+    return {"tests": tests, "rc": rc, "tail": out, "collection_errors": collection_errors}
 
 
 def last_lines(text: str, n: int = 40) -> str:
