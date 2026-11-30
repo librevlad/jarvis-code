@@ -101,6 +101,21 @@ def ensure_integration(repo: str, base: str, integration: str, wt_root: str) -> 
     return path
 
 
+def sync_with_base(integ_wt: str, base: str) -> str:
+    """Bring the owner's new commits on `base` into the integration branch before work starts: otherwise attempts
+    are built on stale code and `accept` can no longer fast-forward. A conflict stops everything untouched."""
+    behind = subprocess.run(["git", "merge-base", "--is-ancestor", base, "HEAD"], cwd=integ_wt, capture_output=True,
+                            timeout=60, creationflags=conf.NO_WINDOW)
+    if behind.returncode == 0:
+        return ""                                          # nothing new on base
+    out = subprocess.run(["git", *IDENT, "merge", "--no-edit", "-m", f"jc: обновлено из {base}", base], cwd=integ_wt,
+                         capture_output=True, timeout=180, creationflags=conf.NO_WINDOW)
+    if out.returncode:
+        git(["merge", "--abort"], integ_wt, check=False)
+        raise GitError(f"ветка интеграции не сливается с {base}: " + (out.stdout + out.stderr).decode("utf-8", "replace")[-500:])
+    return head(integ_wt)
+
+
 def new_worktree(repo: str, integration: str, path: str, branch: str) -> str:
     """A fresh worktree on a new branch from the integration head; returns the base commit."""
     remove_worktree(repo, path)
@@ -179,13 +194,20 @@ def merged_keys(integ_wt: str) -> set:
     return keys
 
 
-def accept_to_main(repo: str, base: str, integration: str) -> str:
-    """Fast-forward the owner's base branch to the integration branch; refuses if his checkout is not clean."""
+def accept_to_main(repo: str, base: str, integration: str, shared: bool = False) -> str:
+    """Fast-forward the owner's base branch to the integration branch.
+
+    His own project: refuses while his checkout has uncommitted edits. A shared repository (other sessions keep
+    uncommitted work there all the time, local-ai): those edits are not ours to judge — git's fast-forward itself
+    stops, without touching anything, if it would overwrite one of them."""
     current = git(["rev-parse", "--abbrev-ref", "HEAD"], repo).strip()
     if current != base:
         raise GitError(f"в папке проекта открыта ветка {current}, а не {base}: переключите сами")
     dirty = [l for l in git(["status", "--porcelain", "--untracked-files=no"], repo).splitlines() if l.strip()]
-    if dirty:
+    if dirty and not shared:
         raise GitError("в папке проекта есть несохранённые правки: сначала закоммитьте или уберите их")
-    git(["merge", "--ff-only", integration], repo)
+    try:
+        git(["merge", "--ff-only", integration], repo)
+    except GitError as ex:
+        raise GitError("слияние остановлено, ничего не изменено: " + str(ex)[-500:]) from None
     return head(repo)

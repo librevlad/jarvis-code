@@ -227,6 +227,49 @@ def test_existing_shared_repo_keeps_settings_in_profile_and_tolerates_other_sess
     other_session = str(repo / "someone_elses_work.txt")       # another session writes there at the same time
     orchestrator.run(con, "shared", executor=Fake({"calc.py": GOOD_ADD, other_session: "x"}), log=lambda *_: None)
     assert states(con, "shared")["add"] == "accepted"
+    # another session's uncommitted edit of an unrelated tracked file does not block the owner's accept
+    (repo / "README.md").write_text("чужая несохранённая правка", encoding="utf-8")
+    orchestrator.accept(con, "shared")
+    assert (repo / "calc.py").exists() and (repo / "README.md").read_text(encoding="utf-8") == "чужая несохранённая правка"
+
+
+def test_owners_new_commits_reach_integration_and_accept_still_fast_forwards(env):
+    con, tmp = env
+    p = make(con, tmp, [ADD, dict(MUL, depends=[])])
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_ADD}), only="add", log=lambda *_: None)
+    orchestrator.accept(con, "demo")
+    # the owner commits on his branch after the first accept
+    with open(os.path.join(p["path"], "NOTES.md"), "w", encoding="utf-8") as f:
+        f.write("заметка владельца\n")
+    gitops.git(["add", "-A"], p["path"])
+    gitops.git(["commit", "-q", "-m", "owner"], p["path"])
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_MUL}), log=lambda *_: None)
+    integ = os.path.join(conf.WT_DIR, "demo", "_integration")
+    assert os.path.exists(os.path.join(integ, "NOTES.md"))              # the attempt was built on fresh code
+    orchestrator.accept(con, "demo")                                    # and the fast-forward is possible again
+    assert os.path.exists(os.path.join(p["path"], "calc.py")) and "mul" in open(os.path.join(p["path"], "calc.py"),
+                                                                                 encoding="utf-8").read()
+
+
+def test_shared_accept_stops_untouched_when_it_would_overwrite_someones_edit(env):
+    con, tmp = env
+    repo = tmp / "shared2"
+    repo.mkdir()
+    gitops.git(["init", "-q", "-b", "work"], str(repo))
+    (repo / "calc.py").write_text("# старое\n", encoding="utf-8")
+    gitops.git(["add", "-A"], str(repo))
+    gitops.git(["commit", "-q", "-m", "init"], str(repo))
+    project.init_existing(con, "shared2", str(repo), shared=True)
+    project.import_plan(con, db.project(con, "shared2"),
+                        {"acceptance_files": {"tests/acceptance/test_add.py": ACCEPT["tests/acceptance/test_add.py"]},
+                         "tasks": [dict(ADD, budget=1)]})
+    orchestrator.run(con, "shared2", executor=Fake({"calc.py": GOOD_ADD}), log=lambda *_: None)
+    (repo / "calc.py").write_text("# чужая правка того же файла\n", encoding="utf-8")
+    before = gitops.head(str(repo))
+    with pytest.raises(gitops.GitError, match="ничего не изменено"):
+        orchestrator.accept(con, "shared2")
+    assert gitops.head(str(repo)) == before
+    assert (repo / "calc.py").read_text(encoding="utf-8") == "# чужая правка того же файла\n"
 
 
 FAKE_OC = r'''

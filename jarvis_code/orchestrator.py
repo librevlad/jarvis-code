@@ -63,6 +63,10 @@ def recover(con, prow, e: dict | None = None, log=print) -> list:
     notes = []
     integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"], project.wt_root(prow["name"]))
     merged = gitops.merged_keys(integ)
+    synced = gitops.sync_with_base(integ, prow["base"])
+    if synced:
+        db.event(con, "synced", prow["id"], commit=synced, base=prow["base"])
+        notes.append(f"ветка интеграции обновлена из {prow['base']}")
     for t in db.tasks(con, prow["id"]):
         for a in db.attempts(con, t["id"]):
             if a["finished"]:
@@ -314,7 +318,8 @@ def run(con, name: str, executor=None, only: str | None = None, max_tasks: int |
                 break
         summary = summarize(con, prow)
         if cfg["merge"] == "auto" and summary["all_accepted"] and summary["tasks"]:
-            commit = gitops.accept_to_main(prow["path"], prow["base"], prow["integration"])
+            commit = gitops.accept_to_main(prow["path"], prow["base"], prow["integration"],
+                                           shared=not cfg.get("guard_owner_checkout", True))
             db.event(con, "main", prow["id"], commit=commit, mode="auto")
             log(f"режим «сама»: {prow['base']} обновлена до {commit[:8]}")
         elif summary["all_accepted"] and summary["tasks"]:
@@ -334,7 +339,11 @@ def summarize(con, prow) -> dict:
 
 def accept(con, name: str) -> str:
     prow = db.project(con, name)
-    commit = gitops.accept_to_main(prow["path"], prow["base"], prow["integration"])
+    if not prow:
+        raise ValueError(f"нет проекта {name}")
+    cfg = conf.load_project_config(prow["path"], prow["name"])
+    commit = gitops.accept_to_main(prow["path"], prow["base"], prow["integration"],
+                                   shared=not cfg.get("guard_owner_checkout", True))
     db.event(con, "main", prow["id"], commit=commit, mode="owner")
     return commit
 
