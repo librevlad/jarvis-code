@@ -2,6 +2,7 @@
 import os
 import sqlite3
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -533,3 +534,50 @@ def test_gate_patterns():
     assert gates.is_dep_file("sub/requirements-dev.txt") and gates.is_dep_file("package.json")
     assert gates.signature(["тесты не прошли"], "FAILED tests/acceptance/test_add.py::test_add - x") == \
         "тесты не прошли|tests/acceptance/test_add.py::test_add"
+
+
+def test_import_patch_is_rejected_before_build(env, monkeypatch):
+    con, tmp = env
+    p = make(con, tmp, [dict(ADD, files=["calc.py", "patcher.py"], budget=1)])
+    calls = []
+    monkeypatch.setattr(gates, "g1", lambda *a, **k: (calls.append("build") or [], ""))
+    payload = "import argparse\nargparse.ArgumentParser.parse_args = lambda self: None\n"
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_ADD, "patcher.py": payload}), log=lambda *_: None)
+    task = db.tasks(con, p["id"])[0]
+    attempt = db.attempts(con, task["id"])[0]
+    assert attempt["outcome"] == "rejected" and task["state"] == "needs_owner"
+    assert "подмена модуля при импорте: patcher.py:2" in attempt["feedback"]
+    assert calls == []
+    integ = str(Path(conf.WT_DIR) / "demo" / "_integration")
+    assert "patcher.py" not in gitops.git(["ls-tree", "-r", "--name-only", "HEAD"], integ).splitlines()
+    assert not (Path(p["path"]) / "patcher.py").exists()
+
+
+def test_import_patch_gate_accepts_legitimate_code(env, monkeypatch):
+    con, tmp = env
+    p = make(con, tmp, [dict(ADD, files=["calc.py", "patcher.py"], budget=1)])
+    calls = []
+    monkeypatch.setattr(gates, "g1", lambda *a, **k: (calls.append("build") or [], ""))
+    good = "import json\n\n\nvalue = json.dumps\n"
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_ADD, "patcher.py": good}), log=lambda *_: None)
+    task = db.tasks(con, p["id"])[0]
+    assert [a["outcome"] for a in db.attempts(con, task["id"])] == ["accepted"]
+    assert task["state"] == "accepted" and calls == ["build"]
+
+
+def test_import_patch_gate_covers_aliases_and_indirect_targets():
+    def problems(source):
+        ch = {"files": [{"path": "app.py"}], "content": {"app.py": {"head": source}}}
+        return gates._import_patch_problems(ch)
+
+    bad = [
+        ('from builtins import setattr as sa\nimport json\nsa(json, "dumps", str)\n', 3),
+        ('from sys import *\nmodules["fake"] = object()\n', 2),
+        ('import json\njson.__dict__["dumps"] = str\n', 2),
+        ('import sys\nsys.modules["json"]["dumps"] = str\n', 2),
+        ('import json\njson: object\njson.dumps = str\n', 3),
+    ]
+    for source, line in bad:
+        assert "подмена модуля при импорте: app.py:" + str(line) in problems(source)
+    assert problems("import json\njson: object\n") == []
+    assert problems("import json\nx = (json := 1)\njson.dumps = str\n") == []
