@@ -1,0 +1,230 @@
+"""JARVIS Network: the master's service and a worker talk over real HTTP and real git; executors are fakes."""
+import base64
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from jarvis_code import conf, db, gitops, network, orchestrator, project, worker  # noqa: E402
+from jarvis_code.tests.test_jarvis_code import ACCEPT, ADD, GOOD_ADD, env, make  # noqa: E402,F401
+
+
+@pytest.fixture
+def net(env, monkeypatch, tmp_path):
+    """A master service on a free port, one invited worker with its own folder (JC_HOME of the worker)."""
+    con, tmp = env
+    monkeypatch.setattr(network, "tailnet_address", lambda: "127.0.0.1")
+    srv = network.Server(("127.0.0.1", 0), network.Handler)
+    port = srv.server_address[1]
+    network.save_config({"port": port, "workers": {}})
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    path = network.invite("ПК Насти", owner="family", projects=["demo"], out_dir=str(tmp_path / "inv"))
+    text = Path(path).read_bytes().decode("utf-8")
+    inv = json.loads(base64.b64decode(text.split("set JARVIS_INVITE=")[1].split("\r\n")[0]))
+    wid, token = inv["worker"], inv["token"]
+    whome = tmp_path / "worker"
+    (whome / "kit").mkdir(parents=True)
+    (whome / "kit" / "current.txt").write_text(network.code_version(), encoding="utf-8")
+    (whome / "worker.json").write_text("﻿" + json.dumps({"name": "ПК Насти", "models": ["m1", "m2"], "masters": [
+        {"url": f"http://127.0.0.1:{port}", "token": token, "worker": wid}]}), encoding="utf-8")   # with a BOM
+    yield con, tmp, wid, whome, path
+    srv.shutdown()
+
+
+def as_worker(monkeypatch, whome):
+    monkeypatch.setattr(conf, "HOME", str(whome))
+
+
+def worker_loop(stop, executor, rounds):
+    rest = {}
+    while not stop.is_set():
+        rounds.append(worker.one_round(rest, executor))
+        time.sleep(0.3)
+
+
+def test_a_worker_executes_a_slot_attempt_and_the_master_accepts_it(net, monkeypatch):
+    con, tmp, wid, whome, _ = net
+    p = make(con, tmp, [ADD])
+    seen = []
+
+    def fake(wt, message, model, title, timeout, on_session=None, e=None, agent=None):
+        seen.append((Path(wt, ".jc", "TASK.md").read_text(encoding="utf-8"), model, agent))
+        assert Path(wt, "tests", "acceptance", "test_add.py").exists()          # the project tree at the base
+        on_session("ses_w")
+        Path(wt, "calc.py").write_text(GOOD_ADD, encoding="utf-8")
+        return {"session": "ses_w", "text": "СДЕЛАНО: add", "tools": ["write"], "tokens": 42, "rc": 0, "error": "",
+                "timed_out": False, "finished": True, "secs": 1.0, "quota": False}
+    as_worker(monkeypatch, whome)
+    stop, rounds = threading.Event(), []
+    t = threading.Thread(target=worker_loop, args=(stop, fake, rounds), daemon=True)
+    worker.one_round({}, fake)                                   # hello: the worker is on the line
+    assert network.available(wid)
+    t.start()
+    try:
+        summary = orchestrator.run(con, "demo", worker=wid, log=lambda *_: None)
+    finally:
+        stop.set()
+        t.join(10)
+    assert summary["all_accepted"]
+    a = db.attempts(con, db.tasks(con, p["id"])[0]["id"])[-1]
+    assert a["worker"] == wid and a["outcome"] == "accepted" and a["session"] == "ses_w" and a["tokens"] == 42
+    assert "Задача add" in seen[0][0] and seen[0][2] == "build"
+    integ = os.path.join(conf.WT_DIR, "demo", "_integration")
+    assert Path(integ, "calc.py").read_text(encoding="utf-8").replace("\r\n", "\n") == GOOD_ADD
+    st = network.state(wid)
+    assert st["caps"]["cpu"] and st["caps"]["models"] == ["m1", "m2"]
+    assert seen[0][1] == "m1"                                  # a model the worker said it has
+
+
+def test_a_model_the_worker_does_not_have_is_never_sent(net, monkeypatch):
+    con, tmp, wid, whome, _ = net
+    as_worker(monkeypatch, whome)
+    worker.one_round({}, None)                                 # hello: it has m1 and m2
+    ex = network.remote(wid)
+    res = ex(str(tmp), "m", "swarm/smart", "t", 60)
+    assert res["quota"] and "нет модели swarm/smart" in res["error"]
+    assert not os.listdir(network.net_dir("leases")) if os.path.isdir(network.net_dir("leases")) else True
+
+
+def test_a_silent_worker_does_not_spend_the_attempt(net, monkeypatch):
+    con, tmp, wid, whome, _ = net
+    p = make(con, tmp, [ADD])
+    monkeypatch.setattr(network, "CLAIM_WAIT", 1)
+    as_worker(monkeypatch, whome)
+    ex = network.remote(wid)
+    wt = os.path.join(conf.WT_DIR, "x")
+    gitops.git(["init", "-q", wt], str(tmp))
+    Path(wt, "f.txt").write_text("1", encoding="utf-8")
+    gitops.git(["add", "-A"], wt)
+    gitops.git(["commit", "-q", "-m", "b"], wt)
+    res = ex(wt, "m", "opencode/big-pickle", "t", 60)
+    assert res["quota"] and "не взял" in res["error"]
+
+
+def test_slots_take_independent_tasks_and_spare_each_other(env):
+    """Two runs of one project (network slots): a task held by a live other run is not taken, nor one that shares
+    its files; recovery after a crash does not touch the live run's attempt."""
+    con, tmp = env
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        a = {"key": "a", "title": "a", "goal": "a", "files": ["a.py"], "accept": []}
+        b = {"key": "b", "title": "b", "goal": "b", "files": ["a.py", "b.py"], "accept": []}
+        c = {"key": "c", "title": "c", "goal": "c", "files": ["c.py"], "accept": []}
+        p = make(con, tmp, [a, b, c], accept={})
+        con.execute("update task set claim_pid=?, state='running' where key='a'", (other.pid,))
+        aid = db.tasks(con, p["id"])[0]["id"]
+        con.execute("insert into attempt(task_id, n, model, branch, worktree, base_commit, started, pid) values "
+                    "(?,1,'m','jc/a-1','nowhere','x',?,?)", (aid, conf.now(), other.pid))
+        t = orchestrator.next_task(con, p)
+        assert t["key"] == "c"                              # a is held, b shares a.py with it
+        assert db.task_row(con, t["id"])["claim_pid"] == os.getpid()
+        assert orchestrator.next_task(con, p)["key"] == "c"         # its own claim stays its own
+        orchestrator.recover(con, p, log=lambda *_: None)
+        row = db.task_row(con, aid)
+        assert row["state"] == "running"
+        assert db.attempts(con, aid)[0]["finished"] is None          # the live slot's attempt is untouched
+    finally:
+        other.kill()
+        other.wait()
+    orchestrator.recover(con, p, log=lambda *_: None)                # its process is gone now
+    assert db.task_row(con, aid)["state"] == "ready"
+    assert db.attempts(con, aid)[0]["outcome"] == "interrupted"
+
+
+def test_pause_is_one_file_and_updates_come_from_the_master(net, monkeypatch):
+    con, tmp, wid, whome, _ = net
+    as_worker(monkeypatch, whome)
+    (whome / "PAUSE").write_text("", encoding="utf-8")
+    assert worker.one_round({}, None) == "paused"
+    assert network.state(wid)["paused"] and not network.available(wid)
+    (whome / "PAUSE").unlink()
+    (whome / "kit" / "current.txt").write_text("old", encoding="utf-8")
+    assert worker.one_round({}, None) == "updated"
+    ver = (whome / "kit" / "current.txt").read_text(encoding="utf-8")
+    assert ver == network.code_version()
+    assert (whome / "kit" / ver / "jarvis_code" / "__main__.py").exists()
+    cfg = json.loads((whome / "opencode-jarvis-code.json").read_text(encoding="utf-8"))
+    assert cfg["enabled_providers"] == ["opencode"] and "mcp" not in cfg
+    assert not (whome / "kit" / ver / "money").exists()                 # only the kit, not the owner's repo
+
+
+def test_the_invitation_is_one_file_and_its_powershell_parses(net, tmp_path):
+    con, tmp, wid, whome, path = net
+    raw = Path(path).read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")                            # no BOM: cmd.exe reads the first line
+    head, _, ps = raw.decode("utf-8").partition("\r\n#JARVIS-PS1#\r\n")
+    assert head.isascii() and "RunAs" in head and "LastIndexOf('#JARVIS-PS1#')" in head
+    script = tmp_path / "setup.ps1"
+    script.write_text(ps, encoding="utf-8-sig")
+    out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                          "$e = $null; [System.Management.Automation.Language.Parser]::ParseFile("
+                          f"'{script}', [ref]$null, [ref]$e) | Out-Null; $e.Count"], capture_output=True, text=True,
+                         timeout=120)
+    assert out.stdout.strip() == "0", out.stdout + out.stderr
+    token = json.loads(base64.b64decode(head.split("set JARVIS_INVITE=")[1].split("\r\n")[0]))["token"]
+    cfg = network.config()["workers"][wid]
+    assert cfg["projects"] == ["demo"] and cfg["owner"] == "family"
+    assert token not in json.dumps(network.config()) and cfg["token_sha"]           # only the hash stays here
+
+
+def test_a_worker_gets_only_the_projects_files_the_task_needs(env, tmp_path):
+    con, tmp = env
+    wt = str(tmp_path / "proj")
+    gitops.git(["init", "-q", wt], str(tmp_path))
+    for rel in ("jarvis_code/a.py", "tests/test_a.py", "device/homepc.ps1", "money/plan.md", "CLAUDE.md"):
+        Path(wt, *rel.split("/")).parent.mkdir(parents=True, exist_ok=True)
+        Path(wt, *rel.split("/")).write_text("x", encoding="utf-8")
+    Path(wt, "secret.env").write_text("KEY=1", encoding="utf-8")                  # untracked: never sent
+    gitops.git(["add", "jarvis_code", "tests", "device", "money", "CLAUDE.md"], wt)
+    gitops.git(["commit", "-q", "-m", "b"], wt)
+    import io
+    import zipfile
+    names = lambda data: sorted(n for n in zipfile.ZipFile(io.BytesIO(data)).namelist() if not n.endswith("/"))
+    assert names(network.tree_zip(wt, ["jarvis_code", "tests/test_a.py", "new_file.py"])) == \
+        ["jarvis_code/a.py", "tests/test_a.py"]
+    whole = names(network.tree_zip(wt, []))
+    assert "secret.env" not in whole and "money/plan.md" in whole              # no network_paths: tracked tree
+
+
+def test_an_invitation_is_revoked_at_once(net, monkeypatch):
+    con, tmp, wid, whome, _ = net
+    as_worker(monkeypatch, whome)
+    worker.one_round({}, None)
+    assert network.available(wid)
+    ex = network.remote(wid)
+    assert network.revoke(wid) and not network.revoke(wid)
+    assert not network.available(wid)
+    assert worker.one_round({}, None) == "revoked"                              # the token gets 401 now
+    assert "отозвано" in (whome / "logs" / "worker.log").read_text(encoding="utf-8")
+
+
+def test_a_worker_offers_its_free_zen_models_and_the_slot_uses_them(env, monkeypatch):
+    out = ("opencode/beam-free\nopencode/big-pickle\nopencode/claude-paid-model\nopencode/deepseek-v4.1-flash-free\n"
+           "noise line\nopencode/iceman-free\n")
+    monkeypatch.setattr(worker, "_found", {"at": 0.0, "models": []})
+    assert worker.discover(lambda: out) == ["opencode/beam-free", "opencode/big-pickle",
+                                            "opencode/deepseek-v4.1-flash-free", "opencode/iceman-free"]
+    con, tmp = env
+    p = make(con, tmp, [ADD])
+    used = []
+
+    def device(wt, message, model, title, timeout, on_session=None, e=None, agent=None):
+        used.append(model)
+        return {"session": "", "text": "", "tools": [], "tokens": 0, "rc": 1, "error": "429 quota", "quota": True,
+                "timed_out": False, "finished": False, "secs": 0.1}
+    device.worker, device.models, device.extra_paths = "w", (lambda: ["m2", "zz-free"]), []
+    cfg = conf.load_project_config(p["path"], p["name"])
+    row = db.tasks(con, p["id"])[0]
+    orchestrator.attempt(con, p, cfg, row, executor=device, log=lambda *_: None)
+    orchestrator.attempt(con, p, cfg, db.task_row(con, row["id"]), executor=device, log=lambda *_: None)
+    assert used == ["m2", "zz-free"]                         # the project's model it has, then its own free one
+    con.execute("update task set models=? where id=?", (json.dumps(["m1"]), row["id"]))
+    used.clear()
+    orchestrator.attempt(con, p, cfg, db.task_row(con, row["id"]), executor=device, log=lambda *_: None)
+    assert used == ["m1"]                                    # the owner's choice of brain is not widened

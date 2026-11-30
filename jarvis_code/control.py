@@ -320,8 +320,8 @@ def _consult(st: dict, message: str, wt: str, asker, e, nav, now: float, topic: 
 
 
 def _busy(name: str) -> bool:
-    from . import autopilot                                # the same lock rule as the autopilot
-    return bool(autopilot.busy(name))
+    from . import autopilot                                # the same lock rule as the autopilot, network slots too
+    return bool(autopilot.busy_any(name))
 
 
 def _kaizen(st: dict, cfg: dict, lesson: dict) -> str:

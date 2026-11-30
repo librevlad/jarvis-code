@@ -6,11 +6,13 @@ integration branch through its own worktree.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
 import stat
 import subprocess
+import time
 
 from . import conf
 
@@ -23,8 +25,60 @@ class GitError(RuntimeError):
     pass
 
 
-def git_raw(args, cwd: str, check: bool = True, timeout: int = 180) -> bytes:
-    p = subprocess.run(["git", *IDENT, *args], cwd=cwd, capture_output=True, timeout=timeout,
+class Locked(RuntimeError):
+    """The project (or its integration branch) is held by another live process. orchestrator.Locked is this class."""
+
+
+INTEG_WAIT = 120
+
+
+@contextlib.contextmanager
+def integ_lock(name: str, wait: int | None = None):
+    """A short lock on the working copy of the integration branch (<LOCK_DIR>/<project>.integ.lock): several runs
+    of one project (JARVIS Network slots), the planner and approve touch it — reset, clean, merge, revert, commit.
+    Held only for those operations, never while a model works. A live holder — wait up to 120 s, then Locked; the
+    lock of a dead process is taken over."""
+    from . import procs
+    os.makedirs(conf.LOCK_DIR, exist_ok=True)
+    path = os.path.join(conf.LOCK_DIR, f"{name}.integ.lock")
+    end = time.monotonic() + (INTEG_WAIT if wait is None else wait)
+    while True:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            break
+        except FileExistsError:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    pid = int(f.read().strip() or 0)
+            except (OSError, ValueError):
+                pid = 0
+            if not pid or not procs.pid_alive(pid):
+                try:
+                    os.remove(path)                       # its holder is dead
+                except OSError:
+                    pass
+                continue
+            if time.monotonic() >= end:
+                raise Locked(f"ветку интеграции {name} держит процесс {pid}")
+            time.sleep(0.5)
+    try:
+        yield path
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+OWN = [x for i, x in enumerate(IDENT) if "core.autocrlf" not in x and not (x == "-c" and "core.autocrlf" in IDENT[i + 1])]
+
+
+def git_raw(args, cwd: str, check: bool = True, timeout: int = 180, own: bool = False) -> bytes:
+    """`own`: the owner's checkout keeps its own line-ending setting. Forcing autocrlf=false there made a clone
+    with autocrlf=true (CRLF files) look edited whenever git re-read the files (30.11: a promotion refused)."""
+    p = subprocess.run(["git", *(OWN if own else IDENT), *args], cwd=cwd, capture_output=True, timeout=timeout,
                        creationflags=conf.NO_WINDOW)
     if check and p.returncode:
         err = p.stderr.decode("utf-8", "replace").strip() or p.stdout.decode("utf-8", "replace").strip()
@@ -32,8 +86,8 @@ def git_raw(args, cwd: str, check: bool = True, timeout: int = 180) -> bytes:
     return p.stdout
 
 
-def git(args, cwd: str, check: bool = True, timeout: int = 180) -> str:
-    return git_raw(args, cwd, check, timeout).decode("utf-8", "replace")
+def git(args, cwd: str, check: bool = True, timeout: int = 180, own: bool = False) -> str:
+    return git_raw(args, cwd, check, timeout, own).decode("utf-8", "replace")
 
 
 def head(cwd: str) -> str:
@@ -232,7 +286,7 @@ def changes(wt: str, base: str) -> dict:
 
 def porcelain(repo: str) -> str:
     """What the owner's checkout looks like (tracked and untracked), to notice writes outside the worktree."""
-    return git(["status", "--porcelain", "--untracked-files=normal"], repo, check=False)
+    return git(["status", "--porcelain", "--untracked-files=normal"], repo, check=False, own=True)
 
 
 def merge(integ_wt: str, branch: str, message: str) -> tuple:
@@ -271,11 +325,12 @@ def accept_to_main(repo: str, base: str, integration: str, shared: bool = False)
     current = git(["rev-parse", "--abbrev-ref", "HEAD"], repo).strip()
     if current != base:
         raise GitError(f"в папке проекта открыта ветка {current}, а не {base}: переключите сами")
-    dirty = [l for l in git(["status", "--porcelain", "--untracked-files=no"], repo).splitlines() if l.strip()]
+    dirty = [l for l in git(["status", "--porcelain", "--untracked-files=no"], repo, own=True).splitlines() if l.strip()]
     if dirty and not shared:
-        raise GitError("в папке проекта есть несохранённые правки: сначала закоммитьте или уберите их")
+        raise GitError("в папке проекта есть несохранённые правки: сначала закоммитьте или уберите их: "
+                       + "; ".join(dirty[:5]))
     try:
-        git(["merge", "--ff-only", integration], repo)
+        git(["merge", "--ff-only", integration], repo, own=True)
     except GitError as ex:
         raise GitError("слияние остановлено, ничего не изменено: " + str(ex)[-500:]) from None
     return head(repo)

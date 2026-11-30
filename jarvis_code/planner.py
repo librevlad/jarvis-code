@@ -315,8 +315,10 @@ def summary_md(draft: dict) -> str:
 def make(con, prow, request: str, cfg: dict, asker=None, red_check=None, log=print, brain=None) -> dict:
     """A draft plan for the request; raises PlanError if no planner produced a valid one."""
     asker = asker or ask
-    integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"], project.wt_root(prow["name"]))
-    gitops.sync_with_base(integ, prow["base"])
+    with gitops.integ_lock(prow["name"]):                 # not while a run merges into it
+        integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"],
+                                          project.wt_root(prow["name"]))
+        gitops.sync_with_base(integ, prow["base"])
     ctx = context.build(con, prow, request, cfg, integ)
     taken = {r["key"] for r in db.tasks(con, prow["id"])}
     base_prompt = prompt_for(request, ctx, cfg, taken)
@@ -446,7 +448,9 @@ SPLIT = """# Задача не далась исполнителям
 def split(con, prow, task: dict, cfg: dict, asker=None, red_check=None, log=print) -> list:
     """Replace a stuck task with smaller ones; returns the new keys or raises PlanError."""
     asker = asker or ask
-    integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"], project.wt_root(prow["name"]))
+    with gitops.integ_lock(prow["name"]):
+        integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"],
+                                          project.wt_root(prow["name"]))
     tests = []
     for a in task["accept"]:
         tests.append(f"--- {a}\n" + context.read(os.path.join(integ, *a.split("/")), 8000))

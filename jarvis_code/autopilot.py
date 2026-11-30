@@ -110,6 +110,66 @@ def busy(name: str) -> int:
     return pid if pid and procs.pid_alive(pid) else 0
 
 
+def busy_any(name: str) -> int:
+    """The project's own run or any of its JARVIS Network slots (<project>@<worker>.lock) is alive."""
+    pid = busy(name)
+    if pid or not os.path.isdir(conf.LOCK_DIR):
+        return pid
+    for fn in os.listdir(conf.LOCK_DIR):
+        if fn.startswith(name + "@") and fn.endswith(".lock"):
+            pid = busy(fn[:-5])
+            if pid:
+                return pid
+    return 0
+
+
+def claimable(name: str) -> int:
+    """Tasks a new slot could take now (ready or to rework); the slot itself checks independence when it claims."""
+    if not os.path.exists(conf.DB_PATH):
+        return 0
+    con = sqlite3.connect(f"file:{conf.DB_PATH}?mode=ro", uri=True, timeout=30)
+    try:
+        return int(con.execute("select count(*) from task t join project p on p.id=t.project_id where p.name=? and "
+                               "t.state in ('ready','rework')", (name,)).fetchone()[0])
+    finally:
+        con.close()
+
+
+def network_tick(projects: dict, spawner, done: list) -> None:
+    """JARVIS Network on the master: keep the service up and open to the tailnet, and give every worker that is on
+    the line and free a slot in a project it may work on (autopilot.json "network": true, network.json projects)."""
+    from . import network
+    workers = network.config().get("workers") or {}
+    if not workers:
+        return
+    port = int(network.config().get("port") or network.PORT)
+    local = int(network.config().get("local_port") or network.LOCAL_PORT)
+    if not network.up(local):
+        spawner(["network", "serve"], conf.ROOT)
+        done.append("network_started")
+        log(f"сервис JARVIS Network не отвечал — запущен (127.0.0.1:{local}, в сети — порт {port})")
+    try:
+        st = subprocess.run(["tailscale", "serve", "status"], capture_output=True, text=True, timeout=20,
+                            creationflags=conf.NO_WINDOW).stdout
+        if f"127.0.0.1:{local}" not in st:
+            out = subprocess.run(["tailscale", "serve", "--bg", "--tcp", str(port), f"tcp://127.0.0.1:{local}"],
+                                 capture_output=True, text=True, timeout=30, creationflags=conf.NO_WINDOW)
+            log(f"tailscale serve для порта {port}: код {out.returncode} {(out.stdout + out.stderr).strip()[:200]}")
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        log(f"tailscale serve недоступен: {ex}")
+    for wid in workers:
+        if not network.available(wid) or any(busy(f"{p}@{wid}") for p in projects):
+            continue
+        for name, pc in projects.items():
+            if not pc.get("network") or not network.allowed(wid, name) or not claimable(name):
+                continue
+            log_file = os.path.join(conf.PROFILE, "logs", f"{name}@{wid}.log")
+            pid = spawner(["run", name, "--worker", wid, "--log", log_file], live_root(pc))
+            log(f"{name}: слот воркера {wid} открыт (процесс {pid})")
+            done.append(f"{name}@{wid}:run")
+            break
+
+
 def open_tasks(name: str) -> int:
     if not os.path.exists(conf.DB_PATH):
         return 0
@@ -282,6 +342,10 @@ def tick(caller=call, is_online=online, router=None, spawner=None) -> list:
         return ["offline"]
     if router() == "started":
         done.append("router_started")
+    try:
+        network_tick(projects, spawner, done)
+    except Exception as ex:                                 # noqa: BLE001 — the network must not stop the queue
+        log(f"JARVIS Network: сбой захода: {type(ex).__name__}: {str(ex)[:300]}")
     for name, pc in projects.items():
         controlled = control(name, pc, caller, done)
         pid = busy(name)

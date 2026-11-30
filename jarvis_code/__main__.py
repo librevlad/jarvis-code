@@ -124,6 +124,13 @@ def main(argv=None) -> int:
     s.add_argument("--models", help="мозг этой задачи: heretic, abliterated, big-pickle, … через запятую")
     s = sub.add_parser("run")
     s.add_argument("name"); s.add_argument("--task"); s.add_argument("--max", type=int); s.add_argument("--log")
+    s.add_argument("--worker", default="", help="слот JARVIS Network: попытки выполняет это устройство")
+    s = sub.add_parser("network", help="JARVIS Network: сервис мастера, приглашения воркеров, кто на связи")
+    s.add_argument("action", choices=("serve", "invite", "status", "revoke"))
+    s.add_argument("name", nargs="?", help="для invite: имя устройства, например «ПК Насти»")
+    s.add_argument("--owner", default="owner", help="чьё устройство: owner, family или имя коллеги")
+    s.add_argument("--projects", default="", help="проекты, которые получает воркер: через запятую или *")
+    s.add_argument("--tailscale-key", default="", help="ключ авторизации Tailscale: вход в сеть без логина")
     s = sub.add_parser("status")
     s.add_argument("name", nargs="?")
     for c in ("accept", "pause", "resume"):
@@ -268,8 +275,27 @@ def main(argv=None) -> int:
                 os.makedirs(os.path.dirname(os.path.abspath(a.log)), exist_ok=True)
                 sys.stdout = sys.stderr = open(a.log, "a", encoding="utf-8")
                 print(f"== {conf.now()}")
-            summary = orchestrator.run(con, a.name, only=a.task, max_tasks=a.max)
+            summary = orchestrator.run(con, a.name, only=a.task, max_tasks=a.max, worker=a.worker,
+                                       log=lambda s: print(f"[{conf.now()[11:19]}] {s}", flush=True))
             print("итог: " + ", ".join(f"{k}: {len(v)}" for k, v in summary["by_state"].items()))
+        elif a.cmd == "network":
+            from . import network
+            if a.action == "serve":
+                network.serve()
+            elif a.action == "invite":
+                if not a.name:
+                    raise ValueError("для приглашения нужно имя устройства")
+                projects = "*" if a.projects.strip() == "*" else _list(a.projects)
+                path = network.invite(a.name, a.owner, projects, a.tailscale_key)
+                print(f"установщик: {path}\nОтправьте этот файл; на том компьютере — двойной щелчок и согласие на права "
+                      "администратора.")
+            elif a.action == "revoke":
+                if not a.name:
+                    raise ValueError("какое приглашение отозвать: jarvis-code network revoke <id из network status>")
+                print(f"приглашение {a.name} отозвано: его ключ больше не действует" if network.revoke(a.name)
+                      else f"нет приглашения {a.name}")
+            else:
+                print("\n".join(network.status_lines()) or "воркеров нет: jarvis-code network invite <имя>")
         elif a.cmd == "status":
             _print_status(con, a.name)
         elif a.cmd == "control":

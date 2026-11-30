@@ -133,18 +133,19 @@ def import_plan(con, project_row, plan: dict) -> list:
     order = _toposort(tasks)
     accept_files = plan.get("acceptance_files") or {}
     if accept_files:
-        integ = gitops.ensure_integration(project_row["path"], project_row["base"], project_row["integration"],
-                                          wt_root(project_row["name"]))
-        for rel, text in accept_files.items():
-            rel = rel.replace("\\", "/")
-            if not rel.startswith("tests/acceptance/") or ".." in rel:
-                raise ValueError(f"приёмочный тест вне tests/acceptance/: {rel}")
-            full = os.path.join(integ, *rel.split("/"))
-            os.makedirs(os.path.dirname(full), exist_ok=True)
-            with open(full, "w", encoding="utf-8", newline="\n") as f:
-                f.write(text)
-        if gitops.commit_all(integ, "jc: приёмочные тесты"):
-            db.event(con, "acceptance", project_row["id"], files=sorted(accept_files))
+        with gitops.integ_lock(project_row["name"]):     # runs of the project may be merging at this moment
+            integ = gitops.ensure_integration(project_row["path"], project_row["base"], project_row["integration"],
+                                              wt_root(project_row["name"]))
+            for rel, text in accept_files.items():
+                rel = rel.replace("\\", "/")
+                if not rel.startswith("tests/acceptance/") or ".." in rel:
+                    raise ValueError(f"приёмочный тест вне tests/acceptance/: {rel}")
+                full = os.path.join(integ, *rel.split("/"))
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(text)
+            if gitops.commit_all(integ, "jc: приёмочные тесты"):
+                db.event(con, "acceptance", project_row["id"], files=sorted(accept_files))
     ids = []
     for t in order:
         ids.append(add_task(con, project_row, t["key"], t.get("title") or t["key"], t.get("goal") or "",
