@@ -179,10 +179,19 @@ def restart() -> None:
 # ---- the loop ------------------------------------------------------------------------------------------------------
 def one_round(rest: dict, executor=None) -> str:
     did = "idle"
-    for master in settings().get("masters") or []:
+    masters = settings().get("masters") or []
+    revoked = 0
+    for master in masters:
         try:
             hello = _req(master, "/v1/hello", {"caps": caps(rest), "paused": paused(), "busy": False,
                                                 "version": version()}, timeout=30)
+        except urllib.error.HTTPError as ex:
+            if ex.code == 401:
+                revoked += 1
+                log(f"мастер {master.get('url')}: приглашение отозвано или ключ неверен")
+            else:
+                log(f"мастер {master.get('url')}: ответ {ex.code}")
+            continue
         except (OSError, ValueError, urllib.error.URLError) as ex:
             log(f"мастер {master.get('url')} недоступен: {str(ex)[:150]}")
             continue
@@ -203,7 +212,7 @@ def one_round(rest: dict, executor=None) -> str:
             except Exception as ex:                     # noqa: BLE001 — the master sees the silence and moves on
                 log(f"задача {lease.get('title')}: сбой воркера {type(ex).__name__}: {str(ex)[:300]}")
             return "worked"
-    return did
+    return "revoked" if masters and revoked == len(masters) else did
 
 
 def single() -> bool:
@@ -232,6 +241,9 @@ def main() -> int:
         except Exception as ex:                         # noqa: BLE001 — never die: the next round tries again
             log(f"сбой круга: {type(ex).__name__}: {str(ex)[:300]}")
             what = "error"
+        if what == "revoked":
+            log("все приглашения этого компьютера отозваны — воркер остановлен")
+            return 0
         if what == "updated":
             try:
                 os.remove(home("worker.lock"))      # the new process must not find this one holding it
