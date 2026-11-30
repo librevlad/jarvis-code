@@ -135,7 +135,9 @@ def worker_opencode_config() -> dict:
                                                      "default_agent", "instructions", "model")}
     keep["enabled_providers"] = ["opencode"]
     keep["model"] = "{env:JC_MODEL}"
-    keep["providers"] = {"opencode": (c.get("providers") or {}).get("opencode") or {}}
+    # no apiKey pinned to the owner's variable: the worker's OpenCode uses its own login (`opencode auth login`
+    # with the device owner's account) or the anonymous free tier
+    keep["providers"] = {"opencode": {}}
     if "shell" not in keep:
         keep["shell"] = r"C:\Program Files\Git\bin\bash.exe"
     return keep
