@@ -47,10 +47,22 @@ class Caller:
             return 0, "план 1 утверждён: задач 1"
         return 0, "итог: accepted: 1"
 
+    def spawn(self, args, root):
+        """A run started as its own process: a crashing one leaves its traceback in the project log."""
+        self.calls.append((args[0], root))
+        if root in self.crash:
+            with open(args[-1], "a", encoding="utf-8") as f:
+                f.write("Traceback (most recent call last):\n  ...\nImportError: boom\n")
+        return 4242
+
+
+def tick(caller, online=True):
+    return autopilot.tick(caller, is_online=lambda: online, spawner=getattr(caller, "spawn", None))
+
 
 def test_offline_tick_touches_nothing(ap):
     caller = Caller()
-    assert autopilot.tick(caller, is_online=lambda: False) == ["offline"]
+    assert tick(caller, online=False) == ["offline"]
     assert caller.calls == []
 
 
@@ -60,7 +72,7 @@ def test_busy_project_is_left_to_its_run(ap):
     Path(conf.LOCK_DIR).mkdir(parents=True, exist_ok=True)
     Path(conf.LOCK_DIR, "demo.lock").write_text(str(os.getpid()), encoding="utf-8")
     caller = Caller()
-    assert autopilot.tick(caller, is_online=lambda: True) == ["demo:busy"]
+    assert tick(caller) == ["demo:busy"]
     assert caller.calls == []
 
 
@@ -68,10 +80,11 @@ def test_open_tasks_run_on_live_code_and_fall_back_to_stable(ap):
     con, tmp, live = ap
     make(con, tmp, [ADD])
     caller = Caller()
-    assert autopilot.tick(caller, is_online=lambda: True) == ["demo:run"]
+    assert tick(caller) == ["demo:run"]
     assert caller.calls == [("run", live)]
     broken = Caller(crash={live})                        # a bad self-change: the queue goes on with stable code
-    autopilot.tick(broken, is_online=lambda: True)
+    tick(broken)                                         # the run crashes in its own process, after the tick
+    tick(broken)                                         # the next tick sees the traceback and runs stable code
     assert broken.calls == [("run", live), ("run", conf.ROOT)]
     assert "упала" in Path(conf.PROFILE, "logs", "autopilot.log").read_text(encoding="utf-8")
 
@@ -85,7 +98,7 @@ def test_idle_project_takes_the_next_request_from_the_backlog(ap):
     (d / "002-second.md").write_text("второе", encoding="utf-8")
     (d / "001-first.md").write_text("первое", encoding="utf-8")
     caller = Caller()
-    assert autopilot.tick(caller, is_online=lambda: True) == ["demo:planned", "demo:run"]
+    assert tick(caller) == ["demo:planned", "demo:run"]
     assert caller.calls == [("plan", live), ("approve", live), ("run", live)]
     assert (d / "done" / "001-first.md").exists() and (d / "002-second.md").exists()
 
@@ -99,9 +112,9 @@ def test_a_request_that_cannot_be_planned_goes_to_failed_after_three_tries(ap):
     (d / "001-hard.md").write_text("трудное", encoding="utf-8")
     caller = Caller(plan_ok=False)
     for _ in range(3):
-        assert autopilot.tick(caller, is_online=lambda: True) == ["demo:plan_failed"]
+        assert tick(caller) == ["demo:plan_failed"]
     assert (d / "failed" / "001-hard.md").exists()
-    assert autopilot.tick(caller, is_online=lambda: True) == ["demo:idle"]
+    assert tick(caller) == ["demo:idle"]
 
 
 def test_auto_mode_promotes_every_accepted_task_despite_a_stuck_one(env):
@@ -138,7 +151,7 @@ def test_a_crashing_controller_does_not_stop_the_queue(ap):
     con, tmp, live = ap
     make(con, tmp, [ADD])
     caller = Caller(crash={"control"})
-    assert autopilot.tick(caller, is_online=lambda: True) == ["demo:control_crashed", "demo:run"]
+    assert tick(caller) == ["demo:control_crashed", "demo:run"]
     assert caller.calls == [("control", live), ("run", live)]
 
 
@@ -154,7 +167,7 @@ def test_with_a_control_loop_the_backlog_is_its_own(ap):
     def caller(args, root):
         calls.append(args[0])
         return 0, "управляющий цикл demo: idle"
-    assert autopilot.tick(caller, is_online=lambda: True) == ["demo:control", "demo:idle"]
+    assert tick(caller) == ["demo:control", "demo:idle"]
     assert calls == ["control"] and (d / "001-first.md").exists()
 
 
@@ -174,3 +187,51 @@ def test_a_router_that_is_down_after_a_reboot_is_started(monkeypatch, tmp_path):
     assert autopilot.ensure_router(up=lambda: state["up"], start=start, wait=3, sleep=lambda s: None) == "up"
     assert started == [1]
     assert autopilot.ensure_router(up=lambda: False, start=lambda: None, wait=3, sleep=lambda s: None) == "failed"
+
+
+def test_new_code_that_does_not_start_is_rolled_back(env):
+    """Self-update with rollback: the base goes back to the previous commit, the task's merge is reverted on the
+    integration branch, the task goes to the review with the reason; the next good task is promoted as usual."""
+    con, tmp = env
+    p = make(con, tmp, [ADD], merge="auto")
+    before = gitops.head(p["path"])
+    cfg = conf.load_project_config(p["path"], p["name"])
+    checks = []
+
+    def broken(path, name):
+        checks.append(path)
+        return "python -c: код 1: ImportError: cannot import name 'x'"
+    orchestrator.attempt(con, p, cfg, db.tasks(con, p["id"])[0], executor=Fake({"calc.py": GOOD_ADD}),
+                         log=lambda *_: None)
+    assert orchestrator.promote(con, p, cfg, log=lambda *_: None, check=broken) == ""
+    assert checks == [p["path"]]
+    assert gitops.head(p["path"]) == before and not Path(p["path"], "calc.py").exists()
+    row = db.tasks(con, p["id"])[0]
+    assert row["state"] == "needs_owner" and "откат" in row["why"] and "ImportError" in row["why"]
+    integ = os.path.join(conf.WT_DIR, "demo", "_integration")
+    assert "add" not in gitops.merged_keys(integ) and not Path(integ, "calc.py").exists()
+    ev = con.execute("select data from event where kind='rollback'").fetchone()
+    assert json.loads(ev["data"])["tasks"] == ["add"]
+    assert orchestrator.promote(con, p, cfg, log=lambda *_: None, check=lambda path, name: "") != ""
+    main = json.loads(con.execute("select data from event where kind='main' order by id desc").fetchone()["data"])
+    assert main["prev"] == before and main["check"] == "ok"
+
+
+def test_a_router_that_dies_mid_attempt_does_not_spend_the_attempt(env):
+    """30.11, asked by the owner: the router goes down while an executor works — half a change, a connection
+    error; the attempt does not count and the task waits for the next tick instead of going to the owner."""
+    from jarvis_code import runner
+    con, tmp = env
+    p = make(con, tmp, [ADD])
+    res_err = '{"name":"UnknownError","data":{"message":"Unable to connect. Is the computer able to access the url?"}}'
+    assert any(w in res_err.lower() for w in runner.NET_WORDS)
+
+    def dying(wt, *a, **k):
+        Path(wt, "calc.py").write_text("def add(a, b):\n    return a +", encoding="utf-8")    # half written
+        return {"session": "s", "text": "", "tools": [], "tokens": 5, "rc": 1, "error": res_err, "timed_out": False,
+                "finished": False, "secs": 1.0, "model": "m1", "quota": True}
+    cfg = conf.load_project_config(p["path"], p["name"])
+    assert orchestrator.attempt(con, p, cfg, db.tasks(con, p["id"])[0], executor=dying, log=lambda *_: None) == "quota"
+    a = db.attempts(con, db.tasks(con, p["id"])[0]["id"])[-1]
+    assert a["outcome"] == "quota"
+    assert db.tasks(con, p["id"])[0]["state"] in ("rework", "waiting_quota")

@@ -179,6 +179,12 @@ def prepare(model: str, e: dict | None, con=None, wake_minutes: int = 15) -> dic
 
 QUOTA_WORDS = ("429", "quota", "rate limit", "rate_limit", "too many requests", "insufficient", "limit reached",
                "overloaded", "1305", "1113", "402", "503")
+# The provider cannot be reached (the swarm router went down, the network dropped): like a spent quota, it is not
+# the executor's failure — the attempt does not count, the task waits for the next tick (owner, 30.11: the queue
+# survives a reboot and a router crash during the work).
+NET_WORDS = ("econnrefused", "econnreset", "connection refused", "connectionrefused", "unable to connect",
+             "fetch failed", "getaddrinfo", "enotfound", "etimedout", "socket hang up", "connect timeout",
+             "network error", "networkerror", "connection error", "connectionerror", "502", "504")
 
 
 def execute(wt: str, message: str, model: str, title: str, timeout: int, on_session=None, e: dict | None = None,
@@ -277,5 +283,5 @@ def execute(wt: str, message: str, model: str, title: str, timeout: int, on_sess
         res["error"] = res["error"] or f"исполнитель не уложился в {timeout} с"
     res["text"] = "\n".join(res["text"]).strip()
     low = (res["error"] or "").lower()
-    res["quota"] = bool(res["error"]) and any(w in low for w in QUOTA_WORDS)
+    res["quota"] = bool(res["error"]) and any(w in low for w in QUOTA_WORDS + NET_WORDS)
     return res
