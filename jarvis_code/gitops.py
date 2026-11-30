@@ -129,6 +129,42 @@ def new_worktree(repo: str, integration: str, path: str, branch: str) -> str:
     return head(path)
 
 
+KEEP_CRLF = (".bat", ".cmd")          # new files of these kinds keep the Windows endings they were written with
+
+
+def normalize_eol(wt: str, base: str) -> list:
+    """Give every file the executor touched back the line endings it had at `base`.
+
+    Executors on Windows sometimes write a whole file with CRLF where the repository keeps LF: every line then
+    shows as changed, the size limit rejects a small change, and the history fills with ending flips (30.11.2026:
+    swarm/smart, 1653 changed lines for a 195-line change). A file that had LF at `base` gets LF back; a new
+    file gets LF (git's default here), except .bat/.cmd; a file that already had CRLF at `base`, a binary file and
+    a deleted one are left alone. Returns the paths it fixed."""
+    names = git_raw(["diff", "--name-only", "-z", "--no-renames", base], wt).split(b"\0")
+    names += git_raw(["ls-files", "--others", "--exclude-standard", "-z"], wt).split(b"\0")
+    fixed = []
+    for raw in dict.fromkeys(n for n in names if n):
+        path = raw.decode("utf-8", "surrogateescape")
+        full = os.path.join(wt, *path.split("/"))
+        if not os.path.isfile(full):
+            continue
+        with open(full, "rb") as f:
+            data = f.read()
+        if b"\r\n" not in data or b"\0" in data:
+            continue
+        had = subprocess.run(["git", *IDENT, "cat-file", "blob", f"{base}:{path}"], cwd=wt, capture_output=True,
+                             timeout=60, creationflags=conf.NO_WINDOW)
+        if had.returncode == 0:
+            if b"\r\n" in had.stdout:
+                continue                                    # the file had CRLF before: its endings are its own
+        elif path.lower().endswith(KEEP_CRLF):
+            continue
+        with open(full, "wb") as f:
+            f.write(data.replace(b"\r\n", b"\n"))
+        fixed.append(path)
+    return fixed
+
+
 def commit_all(wt: str, message: str) -> bool:
     """The orchestrator commits what the executor left; the executor's own commits are kept as they are."""
     git(["add", "-A"], wt)
