@@ -221,7 +221,17 @@ def validate(plan: dict, wt: str, cfg: dict, taken: set, red_check=None) -> list
 
 
 def red(plan: dict, wt: str, cfg: dict) -> list:
-    """Every acceptance test must fail on the current code: it is written in a scratch worktree and run there."""
+    """Every acceptance test must fail on the current code: it is written in a scratch worktree and run there.
+
+    Uses gates.acceptance_outcomes and analyses *the exception itself* (type and object), not
+    random lines of the neighbour traceback. A plain task is valid red when it has a real
+    assertion failure or a collection error that names a module of the task
+    (ModuleNotFoundError / ImportError / AttributeError over files/new_files of the task).
+    Fixture errors, NameErrors in the test, missing external deps, collection errors of other
+    modules, setup/teardown errors and exit codes 3/4 are plan problems with the error text.
+    A fully green result is rejected; neighbours (skips, other errors, test-less files) are
+    never hidden behind one valid failure.
+    """
     py = python_of(cfg)
     if not py:
         return []                                      # not pytest: the rule cannot be checked by the program
@@ -244,18 +254,117 @@ def red(plan: dict, wt: str, cfg: dict) -> list:
         for t in plan["tasks"]:
             if t.get("allow_green"):
                 continue
-            files = " ".join(f'"{a}"' for a in t.get("accept") or [])
-            rc, out = procs.run(f"{py} -m pytest {files} -q -p no:cacheprovider", cwd=scratch, timeout=300, shell=True)
-            if rc == 0:
-                problems.append(f"{t['key']}: приёмочный тест уже проходит на текущем коде — он ничего не проверяет")
-            elif rc == 5:
-                problems.append(f"{t['key']}: pytest не нашёл в приёмочных тестах ни одного теста")
-            elif rc is None:
-                problems.append(f"{t['key']}: приёмочные тесты не уложились в 300 с")
+            accept = [gates.norm(a) for a in (t.get("accept") or [])]
+            problems.extend(_task_red_problems(t, accept, scratch, cfg))
     finally:
         gitops.remove_worktree(repo, scratch)
         if gitops.branch_exists(repo, branch):
             gitops.git(["branch", "-D", branch], repo, check=False)
+    return problems
+
+
+def _task_module_names(t: dict, scratch: str) -> set:
+    """Module names that the task may import: exact module.py / module/__init__.py paths
+    of files/new_files, resolved from the project root and from existing import roots
+    (directories without __init__.py), supporting nested packages. No substring matching."""
+    names = set()
+    for f in (t.get("files") or []) + (t.get("new_files") or []):
+        p = gates.norm(f)
+        if not p.endswith(".py"):
+            continue
+        parts = p[:-3].split("/")
+        if len(parts) > 1 and parts[-1] == "__init__":
+            parts = parts[:-1]                          # pkg/__init__.py names the package itself
+        names.add(".".join(parts))                       # project root is an import root
+        for i in range(1, len(parts)):
+            if os.path.exists(os.path.join(scratch, *parts[:i], "__init__.py")):
+                continue                                 # a package directory is not an import root
+            names.add(".".join(parts[i:]))
+    return names
+
+
+_ERROR_LINE = re.compile(r"^(?:E\s+)?([A-Za-z_][\w.]*)\s*:\s*(.*)$")
+
+
+def _error_module(text: str) -> str | None:
+    """Module named by the exception itself (ModuleNotFoundError/ImportError/AttributeError),
+    or None. Analyses the exception line, not neighbouring traceback lines."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    exc_type = msg = None
+    for ln in lines:
+        m = _ERROR_LINE.match(ln)
+        if m:
+            exc_type, msg = m.group(1).split(".")[-1], m.group(2)
+    if exc_type is None:
+        return None
+    if exc_type == "ModuleNotFoundError":
+        m = re.match(r"No module named '([^']+)'", msg or "")
+        return m.group(1) if m else None
+    if exc_type == "ImportError":
+        m = re.search(r"cannot import name '[^']*' from '([^']+)'", msg or "")
+        if m:
+            return m.group(1)
+        m = re.match(r"No module named '([^']+)'", msg or "")
+        return m.group(1) if m else None
+    if exc_type == "AttributeError":
+        m = re.match(r"module '([^']+)' has no attribute", msg or "")
+        return m.group(1) if m else None
+    return None
+
+
+def _is_assertion_failure(message: str) -> bool:
+    m = (message or "").strip()
+    return m.startswith("assert ") or m.startswith("AssertionError:")
+
+
+def _task_red_problems(t: dict, accept: list, scratch: str, cfg: dict) -> list:
+    key = t["key"]
+    timeout = int((cfg.get("timeouts") or {}).get("red", 300) or 300)
+    modules = _task_module_names(t, scratch)
+    problems = []
+    valid_red = False
+    any_collection = False
+    for a in accept:
+        res = gates.acceptance_outcomes(python_of(cfg), [a], scratch, timeout)
+        rc = res.get("rc")
+        if rc == 0:
+            skipped = [tr for tr in res.get("tests") or () if tr["outcome"] == "skipped"]
+            for tr in skipped:
+                problems.append(f"{key}: приёмочный тест пропущен: {a}::{tr['name']}")
+            if not skipped:
+                problems.append(f"{key}: приёмочный тест уже проходит на текущем коде — он ничего не проверяет: {a}")
+            continue
+        if rc == 5:
+            problems.append(f"{key}: pytest не нашёл в приёмочных тестах ни одного теста: {a}")
+            continue
+        if rc is None:
+            problems.append(f"{key}: приёмочные тесты не уложились в {timeout} с: {a}")
+            continue
+        if rc in (3, 4):
+            problems.append(f"{key}: pytest завершился с кодом {rc} на приёмочном тесте {a}: {gates.last_lines(res.get('tail') or '', 8)}")
+            continue
+        any_collection = bool(res.get("collection_errors"))
+        for ce in res.get("collection_errors") or ():
+            mod = _error_module(ce.get("message", ""))
+            if mod and mod in modules:
+                valid_red = True                              # collection error naming a task module
+            else:
+                problems.append(f"{key}: ошибка сбора приёмочного теста {a}: {ce.get('message', '')}")
+        for tr in res.get("tests") or ():
+            if tr["outcome"] == "failed":
+                if _is_assertion_failure(tr.get("message", "")):
+                    valid_red = True                          # a real assertion failure
+                else:
+                    problems.append(
+                        f"{key}: приёмочный тест падает не из-за assert: {a}::{tr['name']}: {tr.get('message', '')}")
+            elif tr["outcome"] == "skipped":
+                problems.append(f"{key}: приёмочный тест пропущен: {a}::{tr['name']}")
+            elif tr["outcome"] == "error":
+                problems.append(f"{key}: приёмочный тест не выполнен (ошибка): {a}::{tr['name']}: {tr.get('message', '')}")
+        if not res.get("tests") and not res.get("collection_errors"):
+            problems.append(f"{key}: в приёмочном тесте {a} нет ни одного теста")
+    if not valid_red and not any_collection:
+        problems.append(f"{key}: приёмочные тесты не дали ни одного падения на текущем коде")
     return problems
 
 
