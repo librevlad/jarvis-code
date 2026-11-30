@@ -15,6 +15,7 @@ import ctypes
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -70,6 +71,25 @@ def _req(master: dict, path: str, body=None, timeout: int = 60, raw: bool = Fals
 
 # ---- what this computer has ---------------------------------------------------------------------------------------
 _static = {}
+_found = {"at": 0.0, "models": []}
+FREE = re.compile(r"^opencode/([\w.\-]+-free|big-pickle)$")
+
+
+def discover(run=None) -> list:
+    """The free OpenCode Zen models this computer's OpenCode offers now (with its owner's login or anonymously),
+    asked once an hour: `opencode models`. Paid models are left out — the device owner's money is not ours."""
+    if _found["models"] and time.time() - _found["at"] < 3600:
+        return _found["models"]
+    run = run or (lambda: subprocess.run([conf.OPENCODE, "models", "--standalone"], env=runner.env(),
+                                         capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                         timeout=180, creationflags=conf.NO_WINDOW).stdout)
+    try:
+        found = [line.strip() for line in run().splitlines() if FREE.match(line.strip())]
+    except (OSError, subprocess.TimeoutExpired):
+        found = []
+    if found:
+        _found.update(at=time.time(), models=found)
+    return _found["models"]
 
 
 def caps(rest: dict) -> dict:
@@ -94,7 +114,7 @@ def caps(rest: dict) -> dict:
         _static.update(cpu=os.cpu_count(), ram_gb=ram, gpu=gpu, opencode=os.path.exists(conf.OPENCODE),
                        codex=bool(shutil.which("codex") or shutil.which("codex.cmd")), host=os.environ.get("COMPUTERNAME", ""))
     now = time.time()
-    models = settings().get("models") or DEFAULT_MODELS
+    models = settings().get("models") or discover() or DEFAULT_MODELS
     return {**_static, "models": [m for m in models if float(rest.get(m, 0)) <= now],
             "resting": {m: int(t - now) for m, t in rest.items() if float(t) > now}}
 

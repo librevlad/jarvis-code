@@ -220,7 +220,11 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
     device_models = getattr(executor, "models", None)     # a JARVIS Network worker runs only what it has
     if callable(device_models) and getattr(executor, "worker", ""):
         have = device_models()
-        cfg["models"] = [m for m in cfg["models"] if m in have] or cfg["models"]
+        ours = [m for m in cfg["models"] if m in have]
+        if task.get("models"):           # the owner chose the brain: only what the device has of it
+            cfg["models"] = ours or cfg["models"]
+        else:                            # the project's models first, then the device's own free models
+            cfg["models"] = ours + [m for m in have if m not in ours] or cfg["models"]
         executor.extra_paths = list(task["files"]) + list(task["accept"])     # its files go with the task
     hist = [dict(a) for a in db.finished_attempts(con, t["id"])]
     n = len(db.attempts(con, t["id"])) + 1

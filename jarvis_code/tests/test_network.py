@@ -202,3 +202,29 @@ def test_an_invitation_is_revoked_at_once(net, monkeypatch):
     assert not network.available(wid)
     assert worker.one_round({}, None) == "revoked"                              # the token gets 401 now
     assert "отозвано" in (whome / "logs" / "worker.log").read_text(encoding="utf-8")
+
+
+def test_a_worker_offers_its_free_zen_models_and_the_slot_uses_them(env, monkeypatch):
+    out = ("opencode/beam-free\nopencode/big-pickle\nopencode/claude-paid-model\nopencode/deepseek-v4.1-flash-free\n"
+           "noise line\nopencode/iceman-free\n")
+    monkeypatch.setattr(worker, "_found", {"at": 0.0, "models": []})
+    assert worker.discover(lambda: out) == ["opencode/beam-free", "opencode/big-pickle",
+                                            "opencode/deepseek-v4.1-flash-free", "opencode/iceman-free"]
+    con, tmp = env
+    p = make(con, tmp, [ADD])
+    used = []
+
+    def device(wt, message, model, title, timeout, on_session=None, e=None, agent=None):
+        used.append(model)
+        return {"session": "", "text": "", "tools": [], "tokens": 0, "rc": 1, "error": "429 quota", "quota": True,
+                "timed_out": False, "finished": False, "secs": 0.1}
+    device.worker, device.models, device.extra_paths = "w", (lambda: ["m2", "zz-free"]), []
+    cfg = conf.load_project_config(p["path"], p["name"])
+    row = db.tasks(con, p["id"])[0]
+    orchestrator.attempt(con, p, cfg, row, executor=device, log=lambda *_: None)
+    orchestrator.attempt(con, p, cfg, db.task_row(con, row["id"]), executor=device, log=lambda *_: None)
+    assert used == ["m2", "zz-free"]                         # the project's model it has, then its own free one
+    con.execute("update task set models=? where id=?", (json.dumps(["m1"]), row["id"]))
+    used.clear()
+    orchestrator.attempt(con, p, cfg, db.task_row(con, row["id"]), executor=device, log=lambda *_: None)
+    assert used == ["m1"]                                    # the owner's choice of brain is not widened
