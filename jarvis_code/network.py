@@ -146,6 +146,11 @@ def remote(wid: str):
     """An executor (runner.execute's signature) that has worker `wid` do the attempt."""
 
     def execute(wt, message, model, title, timeout, on_session=None, e=None, agent=None):
+        have = execute.models()
+        if have and model not in have:            # not this device's model (or resting after its quota)
+            return {"session": "", "text": "", "tools": [], "tokens": 0, "rc": None, "timed_out": False,
+                    "finished": False, "secs": 0.0, "model": model, "quota": True, "worker": wid,
+                    "error": f"у воркера {wid} сейчас нет модели {model} (есть: {', '.join(have)})"}
         lid = dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
         d = net_dir("leases", lid)
         os.makedirs(d, exist_ok=True)
@@ -203,6 +208,7 @@ def remote(wid: str):
             shutil.rmtree(d, ignore_errors=True)
 
     execute.worker = wid
+    execute.models = lambda: list((state(wid).get("caps") or {}).get("models") or [])   # what it can run now
     return execute
 
 
