@@ -25,6 +25,8 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import time
+import urllib.request
 
 from . import conf, procs
 
@@ -56,6 +58,46 @@ def online(hosts=NET_CHECK, timeout: float = 5.0) -> bool:
         except OSError:
             continue
     return False
+
+
+ROUTER = "http://127.0.0.1:18200"
+
+
+def router_up(timeout: float = 3.0) -> bool:
+    try:
+        with urllib.request.urlopen(ROUTER + "/health", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:                                       # noqa: BLE001
+        return False
+
+
+def start_router() -> None:
+    """The swarm router the same way Code-With-Swarm.ps1 starts it: pythonw of its venv, its config, its logs. A
+    process of its own that outlives this tick (not in the job object of procs)."""
+    config = os.path.join(conf.HOME, "swarm", "configs", "icg-laptop.json")
+    pyw = os.path.join(conf.HOME, "swarm", ".venv", "Scripts", "pythonw.exe")
+    logs = os.path.join(conf.HOME, "logs", "swarm", "icg")
+    os.makedirs(logs, exist_ok=True)
+    with open(os.path.join(logs, "gateway.out.log"), "ab") as out, open(os.path.join(logs, "gateway.err.log"), "ab") as err:
+        subprocess.Popen([pyw, "-m", "swarm.gateway", "--config", config], cwd=conf.HOME, stdout=out, stderr=err,
+                         stdin=subprocess.DEVNULL, creationflags=0x00000008 | 0x00000200 | conf.NO_WINDOW)
+
+
+def ensure_router(up=router_up, start=start_router, wait: int = 40, sleep=time.sleep) -> str:
+    """After a reboot nobody starts the swarm router (only Code-With-Swarm.ps1 does), and with the free OpenCode
+    quota spent it is the only executor and reviewer left: the autopilot brings it up."""
+    if up():
+        return "up"
+    if not os.path.exists(os.path.join(conf.HOME, "swarm", "configs", "icg-laptop.json")):
+        return "no_config"
+    start()
+    for _ in range(wait):
+        sleep(1)
+        if up():
+            log("рой не отвечал — запущен заново")
+            return "started"
+    log("рой не отвечал и не поднялся за 40 с: см. logs/swarm/icg/gateway.err.log")
+    return "failed"
 
 
 def busy(name: str) -> int:
@@ -192,8 +234,9 @@ def control(name: str, pc: dict, caller, done: list) -> bool:
     return True                            # the loop owns the backlog: goals come from it
 
 
-def tick(caller=call, is_online=online) -> list:
+def tick(caller=call, is_online=online, router=None) -> list:
     """One pass over the projects; returns what was done, for the log and the tests."""
+    router = router or ensure_router
     done = []
     projects = (config().get("projects") or {})
     if not projects:
@@ -201,6 +244,8 @@ def tick(caller=call, is_online=online) -> list:
     if not is_online():
         log("нет сети — следующий заход через 10 минут")
         return ["offline"]
+    if router() == "started":
+        done.append("router_started")
     for name, pc in projects.items():
         controlled = control(name, pc, caller, done)
         pid = busy(name)
