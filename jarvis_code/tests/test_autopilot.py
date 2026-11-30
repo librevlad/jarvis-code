@@ -22,6 +22,7 @@ def ap(env, monkeypatch, tmp_path):
     Path(conf.PROFILE).mkdir(parents=True, exist_ok=True)
     Path(conf.PROFILE, "autopilot.json").write_text(json.dumps({"projects": {"demo": {"live": str(live)}}}),
                                                     encoding="utf-8")
+    monkeypatch.setattr(autopilot, "ensure_router", lambda: "up")      # no real swarm router in tests
     return con, tmp, str(live)
 
 
@@ -155,3 +156,21 @@ def test_with_a_control_loop_the_backlog_is_its_own(ap):
         return 0, "управляющий цикл demo: idle"
     assert autopilot.tick(caller, is_online=lambda: True) == ["demo:control", "demo:idle"]
     assert calls == ["control"] and (d / "001-first.md").exists()
+
+
+def test_a_router_that_is_down_after_a_reboot_is_started(monkeypatch, tmp_path):
+    monkeypatch.setattr(conf, "PROFILE", str(tmp_path))
+    monkeypatch.setattr(conf, "HOME", str(tmp_path))
+    started, state = [], {"up": False}
+    assert autopilot.ensure_router(up=lambda: state["up"], start=lambda: started.append(1), wait=3,
+                                   sleep=lambda s: None) == "no_config"           # not this machine's router
+    (tmp_path / "swarm" / "configs").mkdir(parents=True)
+    (tmp_path / "swarm" / "configs" / "icg-laptop.json").write_text("{}", encoding="utf-8")
+
+    def start():
+        started.append(1)
+        state["up"] = True
+    assert autopilot.ensure_router(up=lambda: state["up"], start=start, wait=3, sleep=lambda s: None) == "started"
+    assert autopilot.ensure_router(up=lambda: state["up"], start=start, wait=3, sleep=lambda s: None) == "up"
+    assert started == [1]
+    assert autopilot.ensure_router(up=lambda: False, start=lambda: None, wait=3, sleep=lambda s: None) == "failed"
