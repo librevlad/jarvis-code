@@ -142,8 +142,19 @@ def worker_opencode_config() -> dict:
 
 
 # ---- leases: the master's side of a remote attempt --------------------------------------------------------------
-def remote(wid: str):
-    """An executor (runner.execute's signature) that has worker `wid` do the attempt."""
+def tree_zip(wt: str, paths: list) -> bytes:
+    """What a worker gets: the tracked files of this project (git archive — never untracked files, keys or the
+    owner's memory), and with `paths` only those paths: the project's network_paths plus the task's own files and
+    acceptance tests. Paths that do not exist yet (new files of the task) are skipped."""
+    keep = sorted({p.replace("\\", "/").rstrip("/") for p in paths or [] if p and "*" not in p
+                   and os.path.exists(os.path.join(wt, *p.split("/")))})
+    args = ["archive", "--format=zip", "HEAD"] + (["--", *keep] if paths else [])
+    return gitops.git_raw(args, wt, timeout=180)
+
+
+def remote(wid: str, paths: list | None = None):
+    """An executor (runner.execute's signature) that has worker `wid` do the attempt. `paths` — the project's
+    network_paths; the orchestrator adds the task's files to execute.extra_paths before each attempt."""
 
     def execute(wt, message, model, title, timeout, on_session=None, e=None, agent=None):
         have = execute.models()
@@ -155,7 +166,7 @@ def remote(wid: str):
         d = net_dir("leases", lid)
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "base.zip"), "wb") as f:
-            f.write(gitops.git_raw(["archive", "--format=zip", "HEAD"], wt, timeout=180))
+            f.write(tree_zip(wt, (list(paths) + list(execute.extra_paths)) if paths else []))
         try:
             with open(os.path.join(wt, ".jc", "TASK.md"), encoding="utf-8") as f:
                 packet = f.read()
@@ -174,6 +185,8 @@ def remote(wid: str):
                 if result is not None:
                     break
                 lease = _read(os.path.join(d, "lease.json")) or lease
+                if wid not in (config().get("workers") or {}):
+                    return {**res, "error": f"приглашение воркера {wid} отозвано", "quota": True}
                 prog = _read(os.path.join(d, "progress.json")) or {}
                 if prog.get("session") and on_session and not reported:
                     on_session(prog["session"])
@@ -209,7 +222,23 @@ def remote(wid: str):
 
     execute.worker = wid
     execute.models = lambda: list((state(wid).get("caps") or {}).get("models") or [])   # what it can run now
+    execute.extra_paths = []
     return execute
+
+
+def revoke(wid: str) -> bool:
+    """Take an invitation back: its token stops working at once (the worker gets 401), its state is forgotten, a
+    slot working with it ends its attempt like a vanished worker (the attempt does not count, the task waits)."""
+    cfg = config()
+    if wid not in (cfg.get("workers") or {}):
+        return False
+    del cfg["workers"][wid]
+    save_config(cfg)
+    try:
+        os.remove(net_dir("workers", f"{wid}.json"))
+    except OSError:
+        pass
+    return True
 
 
 def _read(path: str):
