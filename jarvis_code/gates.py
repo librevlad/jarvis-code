@@ -5,6 +5,7 @@ dependencies, the owner's checkout untouched); В1 — build commands; В2 — t
 """
 from __future__ import annotations
 
+import ast
 import fnmatch
 import os
 import re
@@ -60,6 +61,270 @@ def journal_appended(base: str, head: str) -> bool:
     return journal_lines(head)[:len(before)] == before
 
 
+# Static check of module patching: only the text of the change is read, never the code itself.
+_SKIPPED_BODIES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+_ASSIGN_STMTS = (ast.Assign, ast.AnnAssign, ast.AugAssign)
+_COMPS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def _line(node) -> int:
+    return int(getattr(node, "lineno", 0) or 0)
+
+
+def _ast_children(node):
+    """Children in source order, without function/class/lambda bodies."""
+    for field, value in ast.iter_fields(node):
+        if field == "body" and isinstance(node, _SKIPPED_BODIES):
+            continue
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, ast.AST):
+                    yield item
+        elif isinstance(value, ast.AST):
+            yield value
+
+
+def _walk_ast(node):
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        yield current
+        stack.extend(reversed(list(_ast_children(current))))
+
+
+def _root_name(node):
+    while isinstance(node, (ast.Attribute, ast.Subscript)):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _target_parts(target):
+    if isinstance(target, (ast.Tuple, ast.List)):
+        for item in target.elts:
+            yield from _target_parts(item)
+    elif isinstance(target, ast.Starred):
+        yield from _target_parts(target.value)
+    else:
+        yield target
+
+
+def _assignment_targets(stmt):
+    return list(stmt.targets) if isinstance(stmt, ast.Assign) else [stmt.target]
+
+
+def _is_sys_modules(node, sys_names: set, module_names: set) -> bool:
+    if isinstance(node, ast.Subscript):
+        value = node.value
+        if isinstance(value, ast.Name) and value.id in module_names:
+            return True
+        return (isinstance(value, ast.Attribute) and value.attr == "modules"
+                and isinstance(value.value, ast.Name) and value.value.id in sys_names)
+    return False
+
+
+def _pattern_names(pattern):
+    for node in _walk_ast(pattern):
+        if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            yield node.name
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            yield node.rest
+
+
+class _ImportPatchScan:
+    """Collects source lines where an imported name's own attributes are replaced at module level."""
+
+    def __init__(self):
+        self.names = set()          # names bound by import / import as / from import as
+        self.sys = set()            # names bound to the sys module
+        self.modules = set()        # names bound to sys.modules
+        self.setattr = set()        # names bound to the built-in setattr
+        self.lines = set()
+
+    def scan(self, tree) -> list:
+        self.visit(tree)
+        return sorted(self.lines)
+
+    def visit(self, node) -> None:
+        if node is None:
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for field, value in ast.iter_fields(node):
+                if field != "body":
+                    self._visit_value(value)
+            self._unbind_name(node.name)
+        elif isinstance(node, ast.Lambda):
+            self._visit_value(node.args)                    # the lambda body is a different scope
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            self._record_import(node)
+        elif isinstance(node, _ASSIGN_STMTS):
+            self._visit_assign(node)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            self._visit_value(node.iter)
+            self._unbind(node.target)
+            self._visit_value(node.body)
+            self._visit_value(node.orelse)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                self._visit_value(item.context_expr)
+                if item.optional_vars:
+                    self._unbind(item.optional_vars)
+            self._visit_value(node.body)
+        elif isinstance(node, ast.ExceptHandler):
+            self._visit_value(node.type)
+            if node.name:
+                self._unbind_name(node.name)
+            self._visit_value(node.body)
+        elif isinstance(node, ast.NamedExpr):
+            self._visit_value(node.value)
+            self._unbind(node.target)
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                self._visit_value(target)
+                self._unbind(target)
+        elif isinstance(node, _COMPS):
+            self._visit_comprehension(node)
+        elif hasattr(ast, "Match") and isinstance(node, ast.Match):
+            self._visit_value(node.subject)
+            for case in node.cases:
+                self._visit_value(case.pattern)
+                for name in _pattern_names(case.pattern):
+                    self._unbind_name(name)
+                self._visit_value(case.guard)
+                self._visit_value(case.body)
+        else:
+            if isinstance(node, ast.Call) and self._check_call(node, self.names, self.setattr):
+                self.lines.add(_line(node))
+            for _, value in ast.iter_fields(node):
+                self._visit_value(value)
+
+    def _visit_value(self, value) -> None:
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, ast.AST):
+                    self.visit(item)
+        elif isinstance(value, ast.AST):
+            self.visit(value)
+
+    def _record_import(self, node) -> None:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                self.names.add(bound)
+                if alias.name == "sys" or alias.name.startswith("sys."):
+                    self.sys.add(bound)
+            return
+        if node.level:                                  # a relative import is not the built-in sys module
+            module = ""
+        else:
+            module = node.module or ""
+        for alias in node.names:
+            if alias.name == "*":
+                if module == "sys":
+                    self.modules.add("modules")
+                if module == "builtins":
+                    self.setattr.add("setattr")
+                continue
+            bound = alias.asname or alias.name
+            self.names.add(bound)
+            if module == "sys" and alias.name == "modules":
+                self.modules.add(bound)
+            if module == "builtins" and alias.name == "setattr":
+                self.setattr.add(bound)
+
+    def _unbind_name(self, name: str) -> None:
+        self.names.discard(name)
+        self.sys.discard(name)
+        self.modules.discard(name)
+        self.setattr.discard(name)
+
+    def _unbind(self, target) -> None:
+        for part in _target_parts(target):
+            if isinstance(part, ast.Name):
+                self._unbind_name(part.id)
+
+    def _check_call(self, node, names: set, setattr_names: set) -> bool:
+        func = node.func
+        if isinstance(func, ast.Name):
+            if func.id != "setattr" and func.id not in setattr_names:
+                return False
+        elif isinstance(func, ast.Attribute):
+            if func.attr != "setattr" or _root_name(func.value) not in names:
+                return False
+        else:
+            return False
+        if not node.args:
+            return False
+        return _root_name(node.args[0]) in names
+
+    def _check_target(self, target, names: set, sys_names: set, module_names: set) -> None:
+        for part in _target_parts(target):
+            if isinstance(part, ast.Name):
+                continue
+            if _is_sys_modules(part, sys_names, module_names) or (
+                    isinstance(part, (ast.Attribute, ast.Subscript)) and _root_name(part) in names):
+                self.lines.add(_line(part))
+
+    def _visit_assign(self, node) -> None:
+        names, sys_names, module_names = set(self.names), set(self.sys), set(self.modules)
+        setattr_names = set(self.setattr)
+        targets = _assignment_targets(node)
+        binds = not (isinstance(node, ast.AnnAssign) and node.value is None)  # a bare annotation binds nothing
+        if binds:
+            for target in targets:
+                self._check_target(target, names, sys_names, module_names)
+        expressions = list(targets) if binds else []
+        for field in ("value", "annotation"):
+            value = getattr(node, field, None)
+            if value is not None:
+                expressions.append(value)
+        for expr in expressions:
+            for child in _walk_ast(expr):
+                if isinstance(child, ast.Call) and self._check_call(child, names, setattr_names):
+                    self.lines.add(_line(child))
+                elif isinstance(child, ast.NamedExpr):
+                    self._unbind(child.target)          # a walrus inside the value rebinds for later lines
+        if binds:
+            for target in targets:
+                self._unbind(target)                    # an explicit redefinition stops being an import
+
+    def _visit_comprehension(self, node) -> None:
+        saved = (set(self.names), set(self.sys), set(self.modules), set(self.setattr))
+        try:
+            for gen in node.generators:
+                self._visit_value(gen.iter)
+                self._unbind(gen.target)
+                for condition in gen.ifs:
+                    self._visit_value(condition)
+            if isinstance(node, ast.DictComp):
+                self._visit_value(node.key)
+                self._visit_value(node.value)
+            else:
+                self._visit_value(node.elt)
+        finally:
+            self.names, self.sys, self.modules, self.setattr = saved
+
+
+def _import_patch_problems(ch: dict) -> list:
+    """Check the full HEAD text of new and changed Python files; a file that cannot be parsed is skipped."""
+    content = ch.get("content") or {}
+    found = []
+    for record in ch.get("files") or ():
+        path = norm(record.get("path", ""))
+        if not path.endswith(".py") or "tests" in path.split("/"):
+            continue
+        versions = content.get(record.get("path")) or content.get(path) or {}
+        head = versions.get("head")
+        if not isinstance(head, str):
+            continue
+        try:
+            tree = ast.parse(head)
+        except Exception:                                # broken or undecodable source: skip this file only
+            continue
+        for line in _ImportPatchScan().scan(tree):
+            found.append(f"подмена модуля при импорте: {path}:{line}")
+    return sorted(set(found))
+
+
 def g0(task: dict, cfg: dict, ch: dict, owner_before: str, owner_after: str) -> list:
     problems = []
     if not ch["files"]:
@@ -93,6 +358,7 @@ def g0(task: dict, cfg: dict, ch: dict, owner_before: str, owner_after: str) -> 
                 break
     if cfg.get("guard_owner_checkout", True) and owner_before != owner_after:
         problems.append("изменена папка проекта владельца, а не своя копия кода")
+    problems.extend(_import_patch_problems(ch))
     return problems
 
 
