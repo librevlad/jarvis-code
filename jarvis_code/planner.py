@@ -30,6 +30,9 @@ DEFAULT_PLANNERS = ["codex", "swarm/smart", "opencode/big-pickle"]
 DEFAULT_CRITICS = ["swarm/smart", "opencode/deepseek-v4.1-flash-free", "codex"]
 MAX_LIMIT = {"files": 20, "lines": 1500}
 
+# python_of перенесён в gates; оставляем совместимое имя planner.python_of.
+python_of = gates.python_of
+
 SYSTEM = ("Ты — архитектор JARVIS Code. Превращаешь просьбу владельца в план маленьких проверяемых задач с "
           "приёмочными тестами. Ничего не меняешь в файлах. Отвечаешь одним JSON строго по правилам.")
 
@@ -144,11 +147,6 @@ def extract_json(text: str) -> tuple:
             err = f"JSON не разобрался: {ex}"
             continue
     return None, "в ответе нет JSON-плана в блоке ```json" if not candidates else err
-
-
-def python_of(cfg: dict) -> str:
-    m = re.match(r'\s*(".*?"|\S+)\s+-m\s+pytest', cfg.get("test") or "")
-    return m.group(1) if m else ""
 
 
 def validate(plan: dict, wt: str, cfg: dict, taken: set, red_check=None) -> list:

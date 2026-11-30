@@ -611,3 +611,176 @@ def test_shared_test_is_pending_only_for_the_task_that_does_not_own_it(env):
     # the child runs its own file (other separators are the same file); the parent's unique file stays pending
     assert orchestrator.pending_tests(con, p, "child") == [future]
     assert orchestrator.pending_tests(con, p, "parent") == []
+
+
+def _write_accept(tmp_path, rel, text):
+    target = tmp_path / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    return rel.replace("\\", "/")
+
+
+def test_acceptance_outcomes_reports_all_outcomes(tmp_path):
+    rel = _write_accept(tmp_path, "tests/acceptance/t.py",
+                        "import pytest\n"
+                        "def test_ok():\n    assert True\n"
+                        "def test_bad():\n    assert False, 'expected failure'\n"
+                        "@pytest.mark.skip(reason='blocked')\n"
+                        "def test_skip():\n    pass\n"
+                        "def test_error(jc_missing_fixture):\n    pass\n")
+    result = gates.acceptance_outcomes(sys.executable, [rel], str(tmp_path), 60, env=dict(os.environ))
+    rows = {t["name"]: t for t in result["tests"]}
+    assert {n: rows[n]["outcome"] for n in rows} == {
+        "test_ok": "passed", "test_bad": "failed", "test_skip": "skipped", "test_error": "error"}
+    assert all(t["file"] == rel for t in rows.values())
+    assert "expected failure" in rows["test_bad"]["message"]
+    assert result["rc"] == 1 and result["tail"]
+    assert result["collection_errors"] == []
+    assert not list((tmp_path / ".jc").glob("*.xml"))         # the JUnit report is deleted
+
+
+@pytest.mark.parametrize("body", [
+    "import pytest\n@pytest.mark.skip(reason='blocked')\ndef test_p():\n    pass\n",
+    "import pytest\n@pytest.mark.skipif(True, reason='blocked')\ndef test_p():\n    pass\n",
+    "import pytest\npytest.importorskip('jc_missing_acceptance_dep')\ndef test_p():\n    pass\n",
+    "import pytest\n@pytest.mark.xfail(reason='pending')\ndef test_p():\n    assert False\n",
+])
+def test_acceptance_outcomes_skips_and_xfail_are_not_passed(tmp_path, body):
+    rel = _write_accept(tmp_path, "tests/acceptance/t.py", body)
+    result = gates.acceptance_outcomes(sys.executable, [rel], str(tmp_path), 60)
+    assert [t["outcome"] for t in result["tests"]] == ["skipped"]      # skip/skipif/importorskip/xfail
+    assert result["tests"][0]["file"] == rel                            # importorskip skips the whole module
+    assert not list((tmp_path / ".jc").glob("*.xml"))
+
+
+def test_acceptance_outcomes_collection_error(tmp_path):
+    rel = _write_accept(tmp_path, "tests/acceptance/t.py",
+                        "import jc_missing_acceptance_dep\ndef test_p():\n    pass\n")
+    result = gates.acceptance_outcomes(sys.executable, [rel], str(tmp_path), 60)
+    assert result["collection_errors"]
+    assert result["collection_errors"][0]["file"] == rel
+    assert "ModuleNotFoundError" in result["collection_errors"][0]["message"]
+    assert result["tests"] == []
+    assert not list((tmp_path / ".jc").glob("*.xml"))
+
+
+def test_acceptance_outcomes_empty_file_is_not_success(tmp_path):
+    rel = _write_accept(tmp_path, "tests/acceptance/t.py", "# no collected tests\n")
+    result = gates.acceptance_outcomes(sys.executable, [rel], str(tmp_path), 60)
+    assert result["tests"] == [] and result["collection_errors"] == []
+    assert result["rc"] != 0
+    assert not list((tmp_path / ".jc").glob("*.xml"))
+
+
+def test_acceptance_outcomes_mixed_passed_and_skipped(tmp_path):
+    rel = _write_accept(tmp_path, "tests/acceptance/t.py",
+                        "import pytest\n"
+                        "def test_a():\n    assert True\n"
+                        "@pytest.mark.skip(reason='r')\n"
+                        "def test_b():\n    pass\n")
+    result = gates.acceptance_outcomes(sys.executable, [rel], str(tmp_path), 60)
+    assert {t["name"]: t["outcome"] for t in result["tests"]} == {"test_a": "passed", "test_b": "skipped"}
+    assert result["collection_errors"] == []
+
+
+def test_acceptance_outcomes_two_files_one_empty(tmp_path):
+    good = _write_accept(tmp_path, "tests/acceptance/a.py", "def test_good():\n    assert True\n")
+    _write_accept(tmp_path, "tests/acceptance/b.py", "# no collected tests\n")
+    result = gates.acceptance_outcomes(sys.executable, [good, "tests/acceptance/b.py"], str(tmp_path), 60)
+    assert [t["name"] for t in result["tests"]] == ["test_good"]
+    assert {t["file"] for t in result["tests"]} == {good}
+    assert not list((tmp_path / ".jc").glob("*.xml"))
+
+
+def test_acceptance_outcomes_paths_with_spaces(tmp_path):
+    base = tmp_path / "my project dir"
+    rel = "tests/acceptance/test ok name.py"
+    (base / "tests/acceptance").mkdir(parents=True)
+    (base / rel).write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    result = gates.acceptance_outcomes(sys.executable, [rel], str(base), 60)
+    rows = {t["name"]: t for t in result["tests"]}
+    assert rows["test_ok"]["outcome"] == "passed"
+    assert rows["test_ok"]["file"] == rel
+    assert result["rc"] == 0
+    assert not list((tmp_path / "my project dir" / ".jc").glob("*.xml"))
+
+
+def test_acceptance_outcomes_passes_env(tmp_path):
+    rel = _write_accept(tmp_path, "tests/acceptance/t.py",
+                        "import os\n"
+                        "def test_env():\n    assert os.environ.get('JC_ACCEPTANCE_ENV') == 'yes'\n")
+    result = gates.acceptance_outcomes(sys.executable, [rel], str(tmp_path), 60,
+                                       env=dict(os.environ, JC_ACCEPTANCE_ENV="yes"))
+    assert [t["outcome"] for t in result["tests"]] == ["passed"]       # the variable reached the test process
+    assert result["rc"] == 0
+
+
+def test_acceptance_outcomes_class_methods_and_params(tmp_path):
+    rel = _write_accept(tmp_path, "tests/acceptance/t.py",
+                        "import pytest\n"
+                        "class TestCls:\n"
+                        "    def test_method(self):\n        assert True\n"
+                        "    def test_bad_method(self):\n        assert False\n"
+                        "@pytest.mark.parametrize('x', [1, 2])\n"
+                        "def test_param(x):\n    assert x > 0\n")
+    result = gates.acceptance_outcomes(sys.executable, [rel], str(tmp_path), 60)
+    rows = {t["name"]: t["outcome"] for t in result["tests"]}
+    assert rows == {"test_method": "passed", "test_bad_method": "failed",
+                    "test_param[1]": "passed", "test_param[2]": "passed"}
+    assert all(t["file"] == rel for t in result["tests"])               # file is known for class methods too
+    assert result["rc"] == 1
+
+
+def test_acceptance_outcomes_missing_report_is_not_success(tmp_path, monkeypatch):
+    rel = _write_accept(tmp_path, "tests/acceptance/t.py", "def test_ok():\n    assert True\n")
+    monkeypatch.setattr(gates.procs, "run", lambda *a, **k: (0, ""))    # process "ok", no report written
+    result = gates.acceptance_outcomes(sys.executable, [rel], str(tmp_path), 60)
+    assert result["tests"] == [] and result["collection_errors"] == []
+    assert result["rc"] == 0
+
+
+def test_acceptance_outcomes_corrupt_report_is_not_success(tmp_path, monkeypatch):
+    rel = _write_accept(tmp_path, "tests/acceptance/t.py", "def test_ok():\n    assert True\n")
+
+    def fake_run(argv, cwd=None, timeout=600, env=None, shell=False):
+        for a in argv:
+            if a.startswith("--junitxml="):
+                with open(a.split("=", 1)[1], "w", encoding="utf-8") as f:
+                    f.write("<broken><xml")                            # a partial/corrupt report
+        return 0, "run"
+
+    monkeypatch.setattr(gates.procs, "run", fake_run)
+    result = gates.acceptance_outcomes(sys.executable, [rel], str(tmp_path), 60)
+    assert result["tests"] == [] and result["collection_errors"] == []
+    assert not list((tmp_path / ".jc").glob("*.xml"))                   # still cleaned up
+
+
+def test_acceptance_outcomes_cleans_report_after_timeout(tmp_path, monkeypatch):
+    rel = _write_accept(tmp_path, "tests/acceptance/t.py", "def test_ok():\n    assert True\n")
+    monkeypatch.setattr(gates.procs, "run", lambda *a, **k: (None, "timed out"))   # timeout without sleep
+    result = gates.acceptance_outcomes(sys.executable, [rel], str(tmp_path), 60)
+    assert result["rc"] is None and result["tests"] == []              # a timeout is not success
+    assert not list((tmp_path / ".jc").glob("*.xml"))                   # the report is removed anyway
+
+
+def test_g2_checks_each_acceptance_file(tmp_path):
+    good = _write_accept(tmp_path, "tests/acceptance/a.py", "def test_good():\n    assert True\n")
+    empty = _write_accept(tmp_path, "tests/acceptance/b.py", "# no collected tests\n")
+    skipped = _write_accept(tmp_path, "tests/acceptance/c.py",
+                            "import pytest\n@pytest.mark.skip(reason='blocked')\ndef test_p():\n    pass\n")
+    failed = _write_accept(tmp_path, "tests/acceptance/d.py", "def test_p():\n    assert False, 'boom'\n")
+    cfg = {"test": f'"{sys.executable}" -m pytest {good} -q -p no:cacheprovider', "timeouts": {"test": 60}}
+    problems, tail = gates.g2({"accept": [good, empty, skipped, failed]}, cfg, str(tmp_path))
+    joined = "\n".join(problems)
+    assert f"приёмочный тест не дал тестов: {empty}" in joined
+    assert f"приёмочный тест не выполнен (пропущен): {skipped}::test_p" in joined
+    assert f"приёмочный тест не пройден: {failed}::test_p" in joined and "boom" in joined
+    assert not any(good in p for p in problems)                        # the good file passes silently
+    assert tail
+
+
+def test_g2_keeps_non_pytest_behavior(tmp_path):
+    _write_accept(tmp_path, "tests/acceptance/a.py", "def test_good():\n    assert True\n")
+    cfg = {"test": "echo done", "timeouts": {"test": 60}}
+    problems, tail = gates.g2({"accept": []}, cfg, str(tmp_path))
+    assert problems == [] and "done" in tail                           # a non-pytest command is unchanged
