@@ -63,6 +63,7 @@ def _list(value: str | None) -> list:
 
 
 def _print_status(con, name: str | None) -> None:
+    from . import control
     rows = [db.project(con, name)] if name else con.execute("select * from project order by id").fetchall()
     if not rows or rows[0] is None:
         print("проектов нет" if not name else f"нет проекта {name}")
@@ -71,6 +72,9 @@ def _print_status(con, name: str | None) -> None:
         cfg = conf.load_project_config(p["path"], p["name"])
         print(f"■ {p['name']} — {p['path']} (в {p['base']} сливает: {'сама' if cfg['merge'] == 'auto' else 'по вашему слову'})"
               + (" — ПАУЗА" if p["paused"] else ""))
+        cycle = control.status_line(p["name"])
+        if cycle:
+            print(cycle)
         for t in db.tasks(con, p["id"]):
             atts = db.attempts(con, t["id"])
             last = atts[-1] if atts else None
