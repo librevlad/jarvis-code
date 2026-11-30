@@ -137,6 +137,22 @@ def test_next_planner_takes_over_and_none_means_plan_error(env):
         planner.make(con, p, "умножение", cfg_of(p), asker=Asker(["нет плана"]), log=lambda *_: None)
 
 
+def test_plan_without_any_critic_is_still_a_draft_and_says_so(env):
+    con, p = env
+    good = plan_text([MUL_TASK], {"tests/acceptance/test_mul.py": MUL_TEST})
+    lines = []
+    draft = planner.make(con, p, "умножение", cfg_of(p), asker=Asker([good], fail={"cr/x"}), log=lines.append)
+    assert draft["critic"] is None and "Критик не ответил" in planner.summary_md(draft)
+    assert any("критик cr/x не ответил" in s for s in lines) and any(s.startswith("планировщик pl/a") for s in lines)
+
+
+def test_planning_stops_at_its_total_time_limit(env):
+    con, p = env
+    with pytest.raises(planner.PlanError, match="предел"):
+        planner.make(con, p, "умножение", cfg_of(p, timeouts={"plan_total": 30}),
+                     asker=Asker(["```json\n{}\n```"]), log=lambda *_: None)
+
+
 def test_critic_fix_gets_one_revision_that_must_pass_the_checks(env):
     con, p = env
     first = plan_text([MUL_TASK], {"tests/acceptance/test_mul.py": MUL_TEST})

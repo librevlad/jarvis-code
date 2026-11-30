@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -98,6 +99,7 @@ def main(argv=None) -> int:
                   "big-pickle, deepseek, smart или provider/model; несколько — через запятую, по порядку замен")
     s = sub.add_parser("plan", help="черновик плана из просьбы словами, или готовый план из --file")
     s.add_argument("name"); s.add_argument("request", nargs="?"); s.add_argument("--file")
+    s.add_argument("--request-file", help="длинная просьба из файла (UTF-8)")
     s.add_argument("--brain", help=brain_help)
     s = sub.add_parser("approve", help="утвердить черновик плана (последний или --id)")
     s.add_argument("name"); s.add_argument("--id"); s.add_argument("--run", action="store_true")
@@ -168,8 +170,20 @@ def main(argv=None) -> int:
         url = runner.ensure_service(e)
         path = os.path.abspath(a.path)
         e["PWD"] = path
+        argv = [conf.OPENCODE, "--auto"]
+        if a.brain:
+            # the window has no model flag: a session is created with the brain and the agent `jarvis`, then opened
+            provider, _, mid = model.partition("/")
+            body = json.dumps({"title": "JARVIS Code", "agent": "jarvis",
+                               "model": {"providerID": provider, "id": mid}, "location": {"directory": path}})
+            rc, out = runner.opencode(["api", "session.create", "--data", body], e, cwd=path, timeout=120)
+            m = re.search(r'"id"\s*:\s*"(ses_[^"]+)"', out or "")
+            if not m:
+                print(f"ошибка: сессия с мозгом {model} не создалась: {(out or '')[-300:]}", file=sys.stderr)
+                return 1
+            argv += ["-s", m.group(1)]
         print(f"OpenCode на сервере {url}, папка {path}, мозг {model}", file=sys.stderr)
-        return subprocess.call([conf.OPENCODE, "--auto", "-m", model], cwd=path, env=e)
+        return subprocess.call(argv, cwd=path, env=e)
 
     con = db.connect()
     try:
@@ -188,9 +202,13 @@ def main(argv=None) -> int:
                     plan = json.load(f)
                 ids = project.import_plan(con, p, plan)
                 print(f"задач добавлено: {len(ids)}")
-            elif a.request:
-                draft = planner.make(con, p, a.request, conf.load_project_config(p["path"], p["name"]),
-                                     brain=_list(a.brain))
+            elif a.request or a.request_file:
+                request = a.request
+                if a.request_file:
+                    with open(a.request_file, encoding="utf-8-sig") as f:
+                        request = f.read()
+                draft = planner.make(con, p, request, conf.load_project_config(p["path"], p["name"]),
+                                     brain=_list(a.brain), log=lambda s: print(f"[{conf.now()[11:19]}] {s}", flush=True))
                 print(planner.summary_md(draft))
                 print(f"\nчерновик {draft['id']}; утвердить: jarvis-code approve {a.name} [--run]")
             else:

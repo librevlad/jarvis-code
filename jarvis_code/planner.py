@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import uuid
 
 from . import conf, context, db, gates, gitops, procs, project, review, runner
@@ -304,8 +305,10 @@ def summary_md(draft: dict) -> str:
     for label, key in (("Вопросы", "questions"), ("Допущения", "assumptions")):
         if plan.get(key):
             lines += ["", label + ":"] + [f"- {q}" for q in plan[key]]
-    if draft.get("critic", {}).get("risks"):
+    if (draft.get("critic") or {}).get("risks"):
         lines += ["", "Риски по мнению критика:"] + [f"- {r}" for r in draft["critic"]["risks"]]
+    if not draft.get("critic"):
+        lines += ["", "Критик не ответил: план прошёл только проверку программой."]
     return "\n".join(lines)
 
 
@@ -318,21 +321,32 @@ def make(con, prow, request: str, cfg: dict, asker=None, red_check=None, log=pri
     taken = {r["key"] for r in db.tasks(con, prow["id"])}
     base_prompt = prompt_for(request, ctx, cfg, taken)
     timeout = int((cfg.get("timeouts") or {}).get("plan", 900))
+    total = int((cfg.get("timeouts") or {}).get("plan_total", 1800))   # the whole planning, all models and rounds
+    deadline = time.monotonic() + total
     e = runner.env() if asker is ask else None
     history = []
+    log(f"контекст собран: {len(ctx)} знаков; планировщики: {', '.join(cfg.get('planners') or DEFAULT_PLANNERS)}")
     for model in cfg.get("planners") or DEFAULT_PLANNERS:
         prompt, answer = base_prompt, ""
         for round_ in range(3):
+            left = int(deadline - time.monotonic())
+            if left < 60:
+                history.append(f"{model}: общий предел планирования {total} с исчерпан")
+                log(f"общий предел планирования {total} с исчерпан")
+                break
+            log(f"планировщик {model}, круг {round_ + 1} (осталось {left} с)")
             try:
-                answer = asker(model, prompt, integ, timeout, e, SYSTEM)
+                answer = asker(model, prompt, integ, min(timeout, left), e, SYSTEM)
             except (OSError, RuntimeError, ValueError) as ex:
                 history.append(f"{model}: {str(ex)[:300]}")
                 log(f"планировщик {model} не ответил: {str(ex)[:200]}")
                 break
             plan, err = extract_json(answer)
+            log(f"проверка плана программой ({len((plan or {}).get('tasks') or [])} задач)")
             problems = [err] if err else validate(plan, integ, cfg, taken, red_check)
             history.append(f"{model}, круг {round_ + 1}: " + ("; ".join(problems) if problems else "план прошёл проверку"))
             if not problems:
+                log("план прошёл проверку")
                 break
             log(f"план {model} не прошёл проверку: " + "; ".join(problems)[:300])
             prompt = fix_prompt(base_prompt, answer, problems)
@@ -343,10 +357,19 @@ def make(con, prow, request: str, cfg: dict, asker=None, red_check=None, log=pri
         critic = None
         critics = [c for c in (cfg.get("critics") or DEFAULT_CRITICS) if c != model]
         for cm in critics:
+            left = int(deadline - time.monotonic())
+            if left < 60:
+                history.append("критик: общий предел планирования исчерпан, план без критика")
+                break
+            # a critic gets less time than the planner: it reads a plan, not the whole project (30.11: the swarm's
+            # critic took most of an hour and planning stalled)
+            critic_timeout = min(int((cfg.get("timeouts") or {}).get("critic", 300)), left)
+            log(f"критик {cm} (до {critic_timeout} с)")
             try:
-                critic = critique(request, plan, ctx, cm, integ, timeout, e, asker)
+                critic = critique(request, plan, ctx, cm, integ, critic_timeout, e, asker)
             except (OSError, RuntimeError, ValueError) as ex:
                 history.append(f"критик {cm}: {str(ex)[:200]}")
+                log(f"критик {cm} не ответил: {str(ex)[:150]}")
                 continue
             if critic["verdict"]:
                 break

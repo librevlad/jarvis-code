@@ -187,8 +187,9 @@ def execute(wt: str, message: str, model: str, title: str, timeout: int, on_sess
     e = dict(e or env(model))
     e["PWD"] = wt
     e["JC_MODEL"] = model
+    # the window's default agent is `jarvis` (it orchestrates); an executor is always the plain `build`
     argv = [conf.OPENCODE, "run", "--format", "json", "--auto", "--title", title, "-m", model,
-            *(["--agent", agent] if agent else []), message]
+            "--agent", agent or "build", message]
     started = time.monotonic()
     res = {"session": "", "text": [], "tools": [], "tokens": 0, "rc": None, "error": "", "timed_out": False,
            "finished": False, "secs": 0.0, "model": model}
