@@ -2,6 +2,7 @@
 `python -m jarvis_code` — here a fake caller records the calls instead."""
 import importlib
 import json
+import time
 import os
 import sys
 from pathlib import Path
@@ -235,3 +236,27 @@ def test_a_router_that_dies_mid_attempt_does_not_spend_the_attempt(env):
     a = db.attempts(con, db.tasks(con, p["id"])[0]["id"])[-1]
     assert a["outcome"] == "quota"
     assert db.tasks(con, p["id"])[0]["state"] in ("rework", "waiting_quota")
+
+
+def test_a_crlf_checkout_of_the_owner_is_not_taken_for_edits(env):
+    """30.11: jc-proof was cloned with the owner's core.autocrlf=true (CRLF files); with autocrlf forced off, git
+    re-reading those files saw every one as edited and the promotion was refused. The owner's checkout keeps its
+    own setting."""
+    con, tmp = env
+    p = make(con, tmp, [ADD], merge="auto")
+    repo = p["path"]
+    gitops.git(["config", "core.autocrlf", "true"], repo)
+    files = gitops.git(["ls-files"], repo).split()
+    for rel in files:
+        os.remove(os.path.join(repo, rel))
+    import subprocess
+    subprocess.run(["git", "checkout", "--", "."], cwd=repo, check=True, capture_output=True)   # as the owner's clone: CRLF
+    assert b"\r\n" in Path(repo, "AGENTS.md").read_bytes()
+    later = time.time() + 5
+    for rel in files:                                             # git has to read the files again, as it does
+        os.utime(os.path.join(repo, rel), (later, later))
+    assert gitops.git(["status", "--porcelain", "--untracked-files=no"], repo, own=True).strip() == ""
+    assert gitops.git(["status", "--porcelain", "--untracked-files=no"], repo).strip() != ""   # the old view
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_ADD}), log=lambda *_: None)
+    ev = con.execute("select data from event where kind='main'").fetchall()
+    assert ev, "the accepted task must reach the base branch"

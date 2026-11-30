@@ -143,6 +143,9 @@ def execute(master: dict, lease: dict, rest: dict, executor=None) -> dict:
         while not stop.wait(30):
             try:
                 _req(master, f"/v1/lease/{lease['id']}/progress", {"session": session["id"]}, timeout=30)
+                # a busy worker is still on the line (30.11: a long attempt showed the PC as gone)
+                _req(master, "/v1/hello", {"caps": caps(rest), "paused": paused(), "busy": True, "version": version()},
+                     timeout=30)
             except (OSError, ValueError, urllib.error.URLError):
                 pass
 

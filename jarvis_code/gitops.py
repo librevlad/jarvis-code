@@ -72,8 +72,13 @@ def integ_lock(name: str, wait: int | None = None):
             pass
 
 
-def git_raw(args, cwd: str, check: bool = True, timeout: int = 180) -> bytes:
-    p = subprocess.run(["git", *IDENT, *args], cwd=cwd, capture_output=True, timeout=timeout,
+OWN = [x for i, x in enumerate(IDENT) if "core.autocrlf" not in x and not (x == "-c" and "core.autocrlf" in IDENT[i + 1])]
+
+
+def git_raw(args, cwd: str, check: bool = True, timeout: int = 180, own: bool = False) -> bytes:
+    """`own`: the owner's checkout keeps its own line-ending setting. Forcing autocrlf=false there made a clone
+    with autocrlf=true (CRLF files) look edited whenever git re-read the files (30.11: a promotion refused)."""
+    p = subprocess.run(["git", *(OWN if own else IDENT), *args], cwd=cwd, capture_output=True, timeout=timeout,
                        creationflags=conf.NO_WINDOW)
     if check and p.returncode:
         err = p.stderr.decode("utf-8", "replace").strip() or p.stdout.decode("utf-8", "replace").strip()
@@ -81,8 +86,8 @@ def git_raw(args, cwd: str, check: bool = True, timeout: int = 180) -> bytes:
     return p.stdout
 
 
-def git(args, cwd: str, check: bool = True, timeout: int = 180) -> str:
-    return git_raw(args, cwd, check, timeout).decode("utf-8", "replace")
+def git(args, cwd: str, check: bool = True, timeout: int = 180, own: bool = False) -> str:
+    return git_raw(args, cwd, check, timeout, own).decode("utf-8", "replace")
 
 
 def head(cwd: str) -> str:
@@ -281,7 +286,7 @@ def changes(wt: str, base: str) -> dict:
 
 def porcelain(repo: str) -> str:
     """What the owner's checkout looks like (tracked and untracked), to notice writes outside the worktree."""
-    return git(["status", "--porcelain", "--untracked-files=normal"], repo, check=False)
+    return git(["status", "--porcelain", "--untracked-files=normal"], repo, check=False, own=True)
 
 
 def merge(integ_wt: str, branch: str, message: str) -> tuple:
@@ -320,11 +325,12 @@ def accept_to_main(repo: str, base: str, integration: str, shared: bool = False)
     current = git(["rev-parse", "--abbrev-ref", "HEAD"], repo).strip()
     if current != base:
         raise GitError(f"в папке проекта открыта ветка {current}, а не {base}: переключите сами")
-    dirty = [l for l in git(["status", "--porcelain", "--untracked-files=no"], repo).splitlines() if l.strip()]
+    dirty = [l for l in git(["status", "--porcelain", "--untracked-files=no"], repo, own=True).splitlines() if l.strip()]
     if dirty and not shared:
-        raise GitError("в папке проекта есть несохранённые правки: сначала закоммитьте или уберите их")
+        raise GitError("в папке проекта есть несохранённые правки: сначала закоммитьте или уберите их: "
+                       + "; ".join(dirty[:5]))
     try:
-        git(["merge", "--ff-only", integration], repo)
+        git(["merge", "--ff-only", integration], repo, own=True)
     except GitError as ex:
         raise GitError("слияние остановлено, ничего не изменено: " + str(ex)[-500:]) from None
     return head(repo)
