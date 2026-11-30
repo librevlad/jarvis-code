@@ -363,6 +363,8 @@ def run(con, name: str, executor=None, only: str | None = None, max_tasks: int |
                 t = db.task_row(con, t["id"])
                 if t["state"] in DONE or db.project(con, name)["paused"]:
                     break
+            if t["state"] == "accepted" and cfg["merge"] == "auto":
+                promote(con, prow, cfg, log)
             if (t["state"] == "needs_owner" and cfg.get("replan", True) and not t["parent"]
                     and not t["replans"]):
                 # the missing rung of the ladder: a task that every executor failed is re-planned smaller once
@@ -374,16 +376,27 @@ def run(con, name: str, executor=None, only: str | None = None, max_tasks: int |
             if max_tasks and done >= max_tasks:
                 break
         summary = summarize(con, prow)
-        if cfg["merge"] == "auto" and summary["all_accepted"] and summary["tasks"]:
-            commit = gitops.accept_to_main(prow["path"], prow["base"], prow["integration"],
-                                           shared=not cfg.get("guard_owner_checkout", True))
-            db.event(con, "main", prow["id"], commit=commit, mode="auto")
-            log(f"режим «сама»: {prow['base']} обновлена до {commit[:8]}")
-        elif summary["all_accepted"] and summary["tasks"]:
+        if cfg["merge"] != "auto" and summary["all_accepted"] and summary["tasks"]:   # "auto": promoted per task
             log(f"все задачи приняты; в {prow['base']} — по вашему слову: jarvis-code accept {name}")
         return summary
     finally:
         unlock(lk)
+
+
+def promote(con, prow, cfg: dict, log=print) -> str:
+    """The "auto" mode: every accepted task goes into the base branch at once, so the next run already works with
+    it — this is how the live JARVIS Code (C:\\work\\jc-self) improves itself. A task the executors could not do
+    (needs_owner, a split parent) was never merged and does not hold back the rest. The base moved on its own —
+    git refuses the fast-forward; the next run brings the base into the integration branch and tries again."""
+    try:
+        commit = gitops.accept_to_main(prow["path"], prow["base"], prow["integration"],
+                                       shared=not cfg.get("guard_owner_checkout", True))
+    except gitops.GitError as ex:
+        log(f"режим «сама»: {prow['base']} пока не обновлена — {str(ex)[:300]}")
+        return ""
+    db.event(con, "main", prow["id"], commit=commit, mode="auto")
+    log(f"режим «сама»: {prow['base']} обновлена до {commit[:8]}")
+    return commit
 
 
 def summarize(con, prow) -> dict:

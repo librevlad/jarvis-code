@@ -6,19 +6,23 @@ import json
 import os
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))         # this copy of the code
+# JC_HOME: where the environment lives — OpenCode, the swarm venv, keys, the profile. The live JARVIS Code runs from
+# the checkout it develops itself in (C:\work\jc-self) with the environment of C:\work\local-ai (autopilot.py).
+HOME = os.environ.get("JC_HOME") or ROOT
 # JC_PROFILE moves everything (database, worktrees, OpenCode's own data and its background server) elsewhere: tests
 # and trial runs must not touch the owner's profile.
-PROFILE = os.environ.get("JC_PROFILE") or os.path.join(ROOT, "agent-data", "jarvis-code")
+PROFILE = os.environ.get("JC_PROFILE") or os.path.join(HOME, "agent-data", "jarvis-code")
 DB_PATH = os.path.join(PROFILE, "jarvis-code.db")
 WT_DIR = os.path.join(PROFILE, "wt")
 LOCK_DIR = os.path.join(PROFILE, "locks")
-OPENCODE = os.path.join(ROOT, "agent", "node_modules", "@opencode", "cli-windows-x64", "bin", "opencode.exe")
-OC_CONFIG = os.path.join(ROOT, "opencode-jarvis-code.json")
-GLOBAL_RULES = os.path.join(ROOT, "opencode-glm.AGENTS.md")
+OPENCODE = os.path.join(HOME, "agent", "node_modules", "@opencode", "cli-windows-x64", "bin", "opencode.exe")
+OC_CONFIG = os.path.join(HOME, "opencode-jarvis-code.json")
+GLOBAL_RULES = os.path.join(HOME, "opencode-glm.AGENTS.md")
 KEYS = os.path.join(os.path.expanduser("~"), ".secrets", "keys.env")
-SWARM_KEY = os.path.join(ROOT, "swarm-api-key.txt")
-PW_TOKEN = os.path.join(ROOT, "playwright-extension-token.txt")
+SWARM_KEY = os.path.join(HOME, "swarm-api-key.txt")
+PW_TOKEN = os.path.join(HOME, "playwright-extension-token.txt")
+VENV_PYTHON = os.path.join(HOME, "swarm", ".venv", "Scripts", "python.exe")
 PROJECT_FILE = ".jarvis-code.json"
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
@@ -34,8 +38,8 @@ MODEL_ALIASES = {
     "abliterated-30b": "own/qwen3-30b-abliterated", "abliterated-4b": "own/qwen3-4b-abliterated",
     "big-pickle": "opencode/big-pickle", "deepseek": "opencode/deepseek-v4.1-flash-free", "smart": "swarm/smart",
 }
-MODAL_ACCOUNT = os.path.join(ROOT, "modal", "account.json")
-MODAL_KEY_DIR = ROOT
+MODAL_ACCOUNT = os.path.join(HOME, "modal", "account.json")
+MODAL_KEY_DIR = HOME
 
 
 def resolve_models(models) -> list:
