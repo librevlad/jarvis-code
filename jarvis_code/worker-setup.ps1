@@ -112,7 +112,8 @@ set "PYTHONIOENCODING=utf-8"
 "$py" -m jarvis_code.worker
 "@ | Set-Content -Path "$root\worker-run.cmd" -Encoding ASCII
 "CreateObject(""WScript.Shell"").Run """"""$root\worker-run.cmd"""""", 0, False" | Set-Content -Path "$root\worker-run.vbs" -Encoding ASCII
-$me = "$env:USERDOMAIN\$env:USERNAME"
+# the real account from Windows itself: in an SSH session USERDOMAIN is WORKGROUP, a name that maps to nothing
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 icacls $root /grant "${me}:(OI)(CI)M" /T /Q | Out-Null
 
 # 5. Start at logon and every 10 minutes (one instance); after a reboot it comes back by itself.
