@@ -129,7 +129,7 @@ def init_existing(con, name: str, path: str, test: str | None = None, shared: bo
 def add_task(con, project_row, key: str, title: str, goal: str, files=(), accept=(), depends=(),
              budget: int | None = None, allow_deps: bool = False, per_model: int | None = None,
              limits: dict | None = None, critical: bool = False, parent: str = "", models=None,
-              kind: str = "feature") -> int:
+              kind: str = "feature", allow_green: bool = False) -> int:
     if not KEY_RE.match(key):
         raise ValueError(f"ключ задачи «{key}»: латиница, цифры, - _ .")
     known = {r["key"] for r in db.tasks(con, project_row["id"])}
@@ -145,11 +145,12 @@ def add_task(con, project_row, key: str, title: str, goal: str, files=(), accept
     models = conf.resolve_models(models or [])
     cur = con.execute(
         "insert into task(project_id, key, title, goal, accept, files, depends, allow_deps, budget, per_model, limits, "
-        "critical, parent, models, kind, lang, state, created, updated) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "critical, parent, models, kind, lang, allow_green, state, created, updated) "
+        "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (project_row["id"], key, title, goal, json.dumps(list(accept)), json.dumps(list(files)),
          json.dumps(list(depends)), int(bool(allow_deps)), int(budget or conf.DEFAULT_BUDGET),
          int(per_model or conf.DEFAULT_PER_MODEL), json.dumps(limits), int(bool(critical)), parent,
-         json.dumps(models), kind, lang_of(files), "ready", stamp, stamp))
+         json.dumps(models), kind, lang_of(files), int(bool(allow_green)), "ready", stamp, stamp))
     db.event(con, "task", project_row["id"], cur.lastrowid, key=key, title=title, critical=bool(critical),
              models=models)
     return cur.lastrowid
@@ -187,7 +188,7 @@ def import_plan(con, project_row, plan: dict) -> list:
                             t.get("files") or [], t.get("accept") or [], t.get("depends") or [],
                             t.get("budget"), bool(t.get("allow_deps")), t.get("per_model"),
                             t.get("limits"), bool(t.get("critical")), t.get("parent") or "", t.get("models"),
-                            t.get("kind") or "feature"))
+                            t.get("kind") or "feature", bool(t.get("allow_green"))))
     return ids
 
 

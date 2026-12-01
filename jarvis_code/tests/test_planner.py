@@ -274,3 +274,74 @@ def test_accept_without_text_is_still_rejected(tmp_path):
     problems = planner.validate(plan, str(tmp_path), {"protected": []}, set(), red_check=red_check)
     assert any("test_missing.py" in p and "acceptance_files" in p for p in problems)
     assert calls == []
+
+
+def test_allow_green_checked_all_outcomes(env):
+    con, p = env
+    cfg = {"test": f'"{sys.executable}" -m pytest -q -p no:cacheprovider'}
+    rel = "tests/acceptance/test_probe.py"
+    cases = {
+        "failed": ("def test_probe():\n    assert False\n", "rc=0"),
+        "error": ("def test_probe(jc_missing_fixture):\n    pass\n", "rc=0"),
+        "skipped": ("import pytest\n@pytest.mark.skip(reason='blocked')\ndef test_probe():\n    pass\n", "пропущен"),
+        "xfail": ("import pytest\n@pytest.mark.xfail(reason='pending')\ndef test_probe():\n    assert False\n", "пропущен"),
+        "import": ("import jc_missing_external_dependency\ndef test_probe():\n    pass\n", "ошибка сбора"),
+        "empty": ("# empty\n", "rc=0"),
+        "timeout": ("import time\ndef test_probe():\n    time.sleep(5)\n", "не уложились"),
+    }
+    for name, (body, marker) in cases.items():
+        plan = {"tasks": [{"key": f"g{name}", "title": "g", "goal": "refactor", "files": ["calc.py"], "accept": [rel], "allow_green": True}],
+                "acceptance_files": {rel: body}}
+        cfg_case = dict(cfg)
+        if name == "timeout":
+            cfg_case["timeouts"] = {"red": 1}
+        problems = planner.red(plan, p["path"], cfg_case)
+        assert problems, name
+        assert any(marker in x for x in problems), (name, problems)
+    ok = {"tasks": [{"key": "gok", "title": "g", "goal": "refactor", "files": ["calc.py"], "accept": [rel], "allow_green": True}],
+          "acceptance_files": {rel: "def test_probe():\n    assert True\n"}}
+    assert planner.red(ok, p["path"], cfg) == []
+
+
+def test_allow_green_import_true_false_default_and_direct_add(env):
+    con, p = env
+    rel = "tests/acceptance/test_green.py"
+    body = "def test_green():\n    assert True\n"
+    plan = {"tasks": [
+        {"key": "g1", "title": "g1", "goal": "refactor", "files": ["calc.py"], "accept": [rel], "allow_green": True},
+        {"key": "g2", "title": "g2", "goal": "refactor", "files": ["calc.py"], "accept": ["tests/acceptance/test_g2.py"], "allow_green": False},
+    ], "acceptance_files": {rel: body, "tests/acceptance/test_g2.py": ADD_TEST}}
+    ids = project.import_plan(con, p, plan)
+    rows = {r["key"]: dict(db.task_row(con, i)) for r, i in zip(plan["tasks"], ids)}
+    assert rows["g1"]["allow_green"] == 1
+    assert rows["g2"]["allow_green"] == 0
+    did = project.add_task(con, p, "direct", "direct", "direct", files=["calc.py"], accept=[rel], allow_green=True)
+    assert dict(db.task_row(con, did))["allow_green"] == 1
+    d0 = project.add_task(con, p, "direct0", "direct0", "direct0", files=["calc.py"], accept=[rel])
+    assert dict(db.task_row(con, d0))["allow_green"] == 0
+
+
+def test_allow_green_migration_old_schema_idempotent(env, tmp_path):
+    import sqlite3
+
+    old = tmp_path / "old.db"
+    con0 = sqlite3.connect(str(old))
+    con0.execute("create table project(id integer primary key, name text, path text, created text, base text, integration text, paused integer)")
+    con0.execute("insert into project values (1,'calc','/tmp/calc','now','main','jc/integration',0)")
+    con0.execute("create table task(id integer primary key, project_id integer, key text, title text, goal text, accept text, files text, depends text, allow_deps integer, budget integer, state text, why text, created text, updated text)")
+    con0.execute("insert into task values (1,1,'t','t','g','[]','[]','[]',0,3,'ready','','now','now')")
+    con0.execute("create table event(id integer primary key, at text, project_id integer, task_id integer, attempt_id integer, kind text, data text)")
+    con0.execute("insert into event values (1,'now',1,1,null,'state','{}')")
+    con0.commit()
+    con0.close()
+    con1 = db.connect(str(old))
+    row = dict(con1.execute("select * from task where id=1").fetchone())
+    assert row["allow_green"] == 0
+    ev = con1.execute("select count(*) as n from event").fetchone()["n"]
+    assert ev == 1
+    con1.close()
+    con2 = db.connect(str(old))
+    row2 = dict(con2.execute("select * from task where id=1").fetchone())
+    assert row2["allow_green"] == 0
+    assert con2.execute("select count(*) as n from event").fetchone()["n"] == 1
+    con2.close()
