@@ -19,7 +19,7 @@ from jarvis_code.tests.test_jarvis_code import ACCEPT, ADD, GOOD_ADD, env, make 
 def net(env, monkeypatch, tmp_path):
     """A master service on a free port, one invited worker with its own folder (JC_HOME of the worker)."""
     con, tmp = env
-    monkeypatch.setattr(network, "tailnet_address", lambda: "127.0.0.1")
+    monkeypatch.setattr(network, "tailnet_address", lambda ip=False: "127.0.0.1")
     srv = network.Server(("127.0.0.1", 0), network.Handler)
     port = srv.server_address[1]
     network.save_config({"port": port, "workers": {}})
@@ -250,7 +250,7 @@ def test_an_old_invitation_installs_the_newest_installer(net):
 def test_the_jarvis_window_invites_lists_and_revokes_without_claude(env, monkeypatch, tmp_path):
     from jarvis_code import mcp_server
     con, tmp = env
-    monkeypatch.setattr(network, "tailnet_address", lambda: "127.0.0.1")
+    monkeypatch.setattr(network, "tailnet_address", lambda ip=False: "127.0.0.1")
     names = {t["name"] for t in mcp_server.tool_list()}
     assert {"network_invite", "network_status", "network_revoke"} <= names
     out = mcp_server.call("network_invite", {"name": "ПК Пети", "projects": "demo", "owner": "colleague"}, str(tmp_path))
@@ -261,3 +261,69 @@ def test_the_jarvis_window_invites_lists_and_revokes_without_claude(env, monkeyp
     assert "не подключался" in mcp_server.call("network_status", {}, str(tmp_path))
     assert "отозвано" in mcp_server.call("network_revoke", {"worker": wid}, str(tmp_path))
     assert network.config()["workers"] == {}
+
+
+def ps_parse_errors(path) -> str:
+    out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                          "$e = $null; [System.Management.Automation.Language.Parser]::ParseFile("
+                          f"'{path}', [ref]$null, [ref]$e) | Out-Null; $e.Count"], capture_output=True, text=True,
+                         timeout=120)
+    return out.stdout.strip() + out.stderr
+
+
+def test_a_colleague_gets_his_own_jarvis_code_and_network_tasks_never_see_it(net, monkeypatch):
+    """Owner, 1.12.2026: «У Миши должен появиться собственный полноценный JARVIS Code, а не только воркер моей
+    сети… Наши личные данные, проекты и ключи раздельны»: the window's config has his own agent and MCP server `jc`;
+    the executors of the network's tasks run with the master's config as it came; his own work comes first."""
+    con, tmp, wid, whome, _ = net
+    as_worker(monkeypatch, whome)
+    base = {"agents": {"jarvis": {"mode": "primary"}, "build": {}}, "enabled_providers": ["opencode"]}
+    worker.write_config(base)                                   # an install before the launcher: no MCP server
+    assert "mcp" not in json.loads((whome / "opencode-jarvis-code.json").read_text(encoding="utf-8"))
+    (whome / "jc-python.cmd").write_text("@echo off\n", encoding="utf-8")
+    worker.write_config(base)
+    own = json.loads((whome / "opencode-jarvis-code.json").read_text(encoding="utf-8"))
+    assert own["default_agent"] == "jarvis" and str(whome / "jc-python.cmd") in own["mcp"]["servers"]["jc"]["command"]
+    assert json.loads((whome / worker.NETWORK_CONFIG).read_text(encoding="utf-8")) == base
+    assert worker.lease_env("opencode/big-pickle")["OPENCODE_CONFIG"] == str(whome / worker.NETWORK_CONFIG)
+
+    os.makedirs(conf.LOCK_DIR, exist_ok=True)
+    for name in ("demo@other", "demo.integ"):                   # network slots and short locks are not his work
+        Path(conf.LOCK_DIR, f"{name}.lock").write_text(str(os.getpid()), encoding="utf-8")
+    assert worker.own_work() == ""
+    Path(conf.LOCK_DIR, "mine.lock").write_text(str(os.getpid()), encoding="utf-8")
+
+    def never(*a, **k):
+        raise AssertionError("a network task while his own project runs")
+
+    assert worker.one_round({}, never) == "own"
+    assert network.state(wid)["own"] == "mine"
+    assert any("занят своим проектом mine" in line for line in network.status_lines())
+    Path(conf.LOCK_DIR, "mine.lock").unlink()
+    assert worker.one_round({}, never) == "idle" and network.state(wid)["own"] == ""
+
+
+def test_the_one_line_invitation_fits_a_chat_message_and_parses(env, monkeypatch, tmp_path):
+    """Owner, 1.12.2026: «Установка одним PowerShell-однострочником на чистую Windows»: one line, under one chat
+    message, ASCII (no code-page trouble), admin rights asked once; inside — the invitation with the owner's shared
+    computer and its 100.x address (the same in the colleague's own tailnet) and the bootstrap PowerShell parses."""
+    monkeypatch.setattr(network, "tailnet_address", lambda ip=False: "100.1.2.3" if ip else "laptop.tail1.ts.net")
+    network.save_config({"port": 18400, "workers": {}})
+    share = "https://login.tailscale.com/admin/invite/abc"
+    path = network.invite("Миша", owner="colleague", projects=["demo"], out_dir=str(tmp_path), share=share)
+    line = Path(path[:-4] + ".txt").read_text(encoding="utf-8").strip()
+    assert "\n" not in line and line.isascii() and len(line) < 4000 and "-Verb RunAs" in line
+    script = base64.b64decode(line.split("FromBase64String('")[1].split("'")[0]).decode("utf-8")
+    inv = json.loads(base64.b64decode(script.split("$env:JARVIS_INVITE = '")[1].split("'")[0]))
+    assert inv["master"] == "http://100.1.2.3:18400" and inv["share"] == share and inv["name"] == "Миша"
+    assert "/v1/setup" in script and "Invoke-Expression" in script and "AuthURL" in script
+    boot = tmp_path / "boot.ps1"
+    boot.write_text(script, encoding="utf-8-sig")
+    assert ps_parse_errors(boot) == "0"
+    setup = tmp_path / "setup.ps1"
+    setup.write_text(Path(network.SETUP).read_text(encoding="utf-8"), encoding="utf-8-sig")
+    assert ps_parse_errors(setup) == "0"
+    plain = network.invite("ПК Насти", owner="family", projects=["demo"], out_dir=str(tmp_path))
+    text = Path(plain).read_bytes().decode("utf-8")
+    assert json.loads(base64.b64decode(text.split("set JARVIS_INVITE=")[1].split("\r\n")[0]))["master"] \
+        == "http://laptop.tail1.ts.net:18400"                    # inside the owner's tailnet — the name, as before

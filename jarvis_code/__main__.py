@@ -143,6 +143,8 @@ def main(argv=None) -> int:
     s.add_argument("--owner", default="owner", help="чьё устройство: owner, family или имя коллеги")
     s.add_argument("--projects", default="", help="проекты, которые получает воркер: через запятую или *")
     s.add_argument("--tailscale-key", default="", help="ключ авторизации Tailscale: вход в сеть без логина")
+    s.add_argument("--share", default="", help="ссылка Tailscale «Share node» на этот компьютер — для человека вне "
+                                               "вашей сети Tailscale (коллеги): однострочник откроет её сам")
     s = sub.add_parser("status")
     s.add_argument("name", nargs="?")
     for c in ("accept", "pause", "resume"):
@@ -297,9 +299,10 @@ def main(argv=None) -> int:
                 if not a.name:
                     raise ValueError("для приглашения нужно имя устройства")
                 projects = "*" if a.projects.strip() == "*" else _list(a.projects)
-                path = network.invite(a.name, a.owner, projects, a.tailscale_key)
+                path = network.invite(a.name, a.owner, projects, a.tailscale_key, share=a.share)
                 print(f"установщик: {path}\nОтправьте этот файл; на том компьютере — двойной щелчок и согласие на права "
-                      "администратора.")
+                      f"администратора.\nИли одной строкой: {path[:-4]}.txt — её вставляют в PowerShell на том "
+                      "компьютере.")
             elif a.action == "revoke":
                 if not a.name:
                     raise ValueError("какое приглашение отозвать: jarvis-code network revoke <id из network status>")

@@ -339,7 +339,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/v1/hello":
             os.makedirs(net_dir("workers"), exist_ok=True)
             st = {"seen": time.time(), "caps": body.get("caps") or {}, "paused": bool(body.get("paused")),
-                  "busy": bool(body.get("busy")), "version": body.get("version", ""), "addr": self.client_address[0]}
+                  "busy": bool(body.get("busy")), "own": str(body.get("own") or "")[:80],
+                  "version": body.get("version", ""), "addr": self.client_address[0]}
             _write(net_dir("workers", f"{wid}.json"), st)
             return self._send(200, {"ok": True, "worker": wid, "code": code_version(), "poll": 20})
         if self.path == "/v1/claim":
@@ -382,20 +383,43 @@ def up(port: int | None = None) -> bool:
     return True
 
 
-def tailnet_address() -> str:
-    """This computer's name in the tailnet (MagicDNS) or its 100.x address."""
+def tailnet_address(ip: bool = False) -> str:
+    """This computer's name in the tailnet (MagicDNS) or its 100.x address; `ip` — the address first: a colleague
+    reaches this computer through Tailscale «Share node» from his own tailnet, where the address stays the same."""
     try:
         out = subprocess.run(["tailscale", "status", "--json"], capture_output=True, timeout=20,
                              creationflags=conf.NO_WINDOW).stdout
         me = json.loads(out.decode("utf-8")).get("Self") or {}
-        return (me.get("DNSName") or "").rstrip(".") or (me.get("TailscaleIPs") or [""])[0]
+        name, addr = (me.get("DNSName") or "").rstrip("."), (me.get("TailscaleIPs") or [""])[0]
+        return (addr or name) if ip else (name or addr)
     except Exception:                               # noqa: BLE001
         return ""
 
 
 # ---- invitations ----------------------------------------------------------------------------------------------------
-def invite(name: str, owner: str = "owner", projects="*", tailscale_key: str = "", out_dir: str = "") -> str:
-    """A new worker: its token, its projects, and a one-click installer (.cmd) with the invitation inside."""
+BOOTSTRAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker-bootstrap.ps1")
+
+
+def oneliner(payload: str) -> str:
+    """The invitation as one PowerShell line for a clean Windows (owner, 1.12.2026: «Установка одним
+    PowerShell-однострочником на чистую Windows»): it asks once for admin rights and runs worker-bootstrap.ps1 with
+    the invitation — Tailscale and its login, the owner's shared computer, then the master's fresh installer. The
+    script travels as base64 of UTF-8 (no quoting or code-page trouble with Russian text) and the whole line stays
+    under 4000 characters, one chat message."""
+    with open(BOOTSTRAP, encoding="utf-8") as f:
+        body = "".join(line for line in f if not line.lstrip().startswith("#"))
+    script = f"$env:JARVIS_INVITE = '{payload}'\n" + body
+    b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+    return (f"$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}'));"
+            "Start-Process powershell -Verb RunAs -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -NoExit "
+            "-EncodedCommand '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($s)))")
+
+
+def invite(name: str, owner: str = "owner", projects="*", tailscale_key: str = "", out_dir: str = "",
+           share: str = "") -> str:
+    """A new worker: its token, its projects, and a one-click installer (.cmd) with the invitation inside; next to
+    it, the same invitation as one PowerShell line (.txt, oneliner). `share` — the Tailscale «Share node» link of
+    this computer for someone outside the owner's tailnet: the line opens it after his Tailscale login."""
     cfg = config()
     wid = "".join(ch for ch in name.lower() if ch.isalnum() or ch in "-_")[:32] or "worker"
     if wid in (cfg.get("workers") or {}):
@@ -404,8 +428,9 @@ def invite(name: str, owner: str = "owner", projects="*", tailscale_key: str = "
     cfg.setdefault("workers", {})[wid] = {"name": name, "owner": owner, "projects": projects,
                                           "token_sha": _sha(token), "created": conf.now()}
     save_config(cfg)
-    master = f"http://{tailnet_address() or 'localhost'}:{int(cfg.get('port') or PORT)}"
-    inv = {"master": master, "token": token, "worker": wid, "name": name, "tailscale_key": tailscale_key}
+    master = f"http://{tailnet_address(ip=bool(share)) or 'localhost'}:{int(cfg.get('port') or PORT)}"
+    inv = {"master": master, "token": token, "worker": wid, "name": name, "tailscale_key": tailscale_key,
+           "share": share}
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker-setup.ps1"), encoding="utf-8") as f:
         ps = f.read()
     payload = base64.b64encode(json.dumps(inv).encode("utf-8")).decode("ascii")
@@ -424,6 +449,8 @@ def invite(name: str, owner: str = "owner", projects="*", tailscale_key: str = "
             "pause\r\nexit /b\r\n#JARVIS-PS1#\r\n")
     with open(path, "w", encoding="utf-8", newline="") as f:
         f.write(head + ps.replace("\r\n", "\n").replace("\n", "\r\n"))
+    with open(path[:-4] + ".txt", "w", encoding="utf-8") as f:
+        f.write(oneliner(payload) + "\n")
     return path
 
 
@@ -433,7 +460,8 @@ def status_lines() -> list:
         st = state(wid)
         seen = int(time.time() - float(st.get("seen", 0))) if st else None
         caps = st.get("caps") or {}
-        mark = ("на паузе" if st.get("paused") else "на связи, выполняет задачу" if st.get("busy") else "на связи") \
+        mark = ("на паузе" if st.get("paused") else "на связи, выполняет задачу" if st.get("busy") else
+                f"на связи, занят своим проектом {st['own']}" if st.get("own") else "на связи") \
             if seen is not None and seen < ONLINE_SECS else \
             ("не подключался" if seen is None else f"не на связи {seen // 60} мин")
         out.append(f"{wid} ({w.get('name')}, {w.get('owner')}): {mark}; модели {', '.join(caps.get('models') or [])}; "

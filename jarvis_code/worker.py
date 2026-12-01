@@ -4,10 +4,15 @@ Runs from the kit the master served (JC_HOME = the worker's folder, PYTHONPATH =
 Windows scheduler at logon and every 10 minutes (one instance at a time). Each round:
 1. hello to every master in worker.json, in order — the device owner's own master first, so his tasks come first;
 2. the master's code is newer — download it (git archive), switch, restart;
-3. the PAUSE file exists (the desktop shortcut) — report "paused", take nothing;
+3. the PAUSE file exists (the desktop shortcut) or this computer's own JARVIS Code is running a project — report it,
+   take nothing: the person at this computer comes first;
 4. otherwise claim a lease: unpack the project tree at the attempt's base, run the same OpenCode executor as the
    master (runner.execute) at below-normal priority with this computer's own quota, send the patch back.
 The master judges the result; nothing here decides "done". A model that answers "quota" rests 30 minutes here.
+
+The same kit is also this computer's own JARVIS Code (owner, 1.12.2026: «У Миши должен появиться собственный
+полноценный JARVIS Code, а не только воркер моей сети»): the `jarvis-code` command and the window run it with this
+folder as JC_HOME — its own projects, journal, memory and OpenCode login, which never go to any master.
 """
 from __future__ import annotations
 
@@ -154,7 +159,7 @@ def execute(master: dict, lease: dict, rest: dict, executor=None) -> dict:
         _req(master, f"/v1/lease/{lease['id']}/progress", {"session": ""}, timeout=30)
         log(f"задача {lease['title']}: исполнитель {lease['model']}")
         res = executor(wt, lease["message"], lease["model"], lease["title"], int(lease.get("timeout") or 1800),
-                       on_session=lambda s: session.update(id=s), e=runner.env(lease["model"]),
+                       on_session=lambda s: session.update(id=s), e=lease_env(lease["model"]),
                        agent=lease.get("agent") or "build")
     finally:
         stop.set()
@@ -181,9 +186,7 @@ def update(master: dict, new: str) -> bool:
         shutil.rmtree(tmp, ignore_errors=True)
         zipfile.ZipFile(io.BytesIO(payload)).extractall(tmp)
         os.replace(tmp, dest)
-    config = _req(master, "/v1/opencode", timeout=60)
-    with open(home("opencode-jarvis-code.json"), "w", encoding="utf-8") as f:
-        json.dump(config, f, ensure_ascii=False, indent=1)
+    write_config(_req(master, "/v1/opencode", timeout=60))
     rules = os.path.join(dest, "opencode-glm.AGENTS.md")
     if os.path.exists(rules):
         shutil.copyfile(rules, home("opencode-glm.AGENTS.md"))
@@ -191,6 +194,63 @@ def update(master: dict, new: str) -> bool:
         f.write(ver)
     log(f"код обновлён до {ver[:8]}")
     return True
+
+
+def own_config(base: dict) -> dict:
+    """The OpenCode config of this computer: the master's rules and agents (network.worker_opencode_config: no key and
+    no MCP server of the master's owner) plus what the person here needs for his own JARVIS Code — the window's
+    agent `jarvis` by default and the MCP server `jc` of this kit (through the launcher, which follows updates)."""
+    c = json.loads(json.dumps(base or {}))
+    if "jarvis" in (c.get("agents") or {}):
+        c["default_agent"] = "jarvis"
+    if os.path.exists(home("jc-python.cmd")):                # installs before 1.12.2026 have no launcher yet
+        servers = c.setdefault("mcp", {}).setdefault("servers", {})
+        servers["jc"] = {"type": "local", "codemode": False, "protocol": "legacy",
+                         "command": [os.environ.get("ComSpec") or "cmd.exe", "/c", home("jc-python.cmd"),
+                                     "-m", "jarvis_code.mcp_server"],
+                         "timeout": {"execution": 1800000}}   # planning: a model reads the code for minutes
+    return c
+
+
+NETWORK_CONFIG = "opencode-network.json"
+
+
+def write_config(base: dict) -> str:
+    """Two OpenCode configs: this computer's own (the window, its own JARVIS Code) and the network's — the master's
+    config as it came, for the executors of the master's tasks: they get no tool of the local JARVIS Code, so a task
+    of the network cannot look into the projects of the person here."""
+    for name, data in ((NETWORK_CONFIG, base or {}), ("opencode-jarvis-code.json", own_config(base))):
+        with open(home(name + ".tmp"), "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(home(name + ".tmp"), home(name))
+    return home("opencode-jarvis-code.json")
+
+
+def lease_env(model: str) -> dict:
+    """The environment of an executor of the master's task: the network's config when there is one."""
+    e = runner.env(model)
+    if os.path.exists(home(NETWORK_CONFIG)):
+        e["OPENCODE_CONFIG"] = home(NETWORK_CONFIG)
+    return e
+
+
+def own_work() -> str:
+    """The project this computer's own JARVIS Code is running now ("" — none): its run holds <project>.lock in
+    this folder's profile. Network slots (<project>@<worker>) and short integration locks are not its own work."""
+    if not os.path.isdir(conf.LOCK_DIR):
+        return ""
+    for fn in sorted(os.listdir(conf.LOCK_DIR)):
+        name = fn[:-5]
+        if not fn.endswith(".lock") or "@" in name or name.endswith(".integ"):
+            continue
+        try:
+            with open(os.path.join(conf.LOCK_DIR, fn), encoding="utf-8") as f:
+                pid = int(f.read().strip() or 0)
+        except (OSError, ValueError):
+            continue
+        if pid and procs.pid_alive(pid):
+            return name
+    return ""
 
 
 def restart() -> None:
@@ -204,9 +264,10 @@ def one_round(rest: dict, executor=None) -> str:
     did = "idle"
     masters = settings().get("masters") or []
     revoked = 0
+    own = own_work()
     for master in masters:
         try:
-            hello = _req(master, "/v1/hello", {"caps": caps(rest), "paused": paused(), "busy": False,
+            hello = _req(master, "/v1/hello", {"caps": caps(rest), "paused": paused(), "busy": False, "own": own,
                                                 "version": version()}, timeout=30)
         except urllib.error.HTTPError as ex:
             if ex.code == 401:
@@ -224,6 +285,8 @@ def one_round(rest: dict, executor=None) -> str:
                 return "updated"
         if paused():
             return "paused"
+        if own:
+            return "own"
         try:
             lease = _req(master, "/v1/claim", {}, timeout=30).get("lease")
         except (OSError, ValueError, urllib.error.URLError) as ex:
@@ -279,4 +342,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["config"]:                     # the installer: python -m jarvis_code.worker config <file>
+        with open(sys.argv[2], encoding="utf-8-sig") as f:
+            print(write_config(json.load(f)))
+        sys.exit(0)
     sys.exit(main())

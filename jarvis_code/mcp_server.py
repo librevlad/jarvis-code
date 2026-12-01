@@ -128,7 +128,9 @@ TOOLS = [
                        "это устройство получит, через запятую (или *); без проектов устройство подключится, но задач не "
                        "возьмёт. Спроси владельца, какие проекты дать.",
      {"name": {"type": "string", "description": "имя устройства или человека, например «ПК Пети»"},
-      "projects": {"type": "string"}, "owner": {"type": "string", "description": "чьё устройство: family, colleague…"}},
+      "projects": {"type": "string"}, "owner": {"type": "string", "description": "чьё устройство: family, colleague…"},
+      "share": {"type": "string", "description": "ссылка Tailscale «Share node» на этот компьютер, если человек не в "
+                                                 "сети Tailscale владельца"}},
      ["name"]),
     ("network_status", "Кто в JARVIS Network: устройства, на связи ли, их модели и ресурсы, проекты.", {}, []),
     ("network_revoke", "Отозвать приглашение устройства: его ключ сразу перестаёт действовать.",
@@ -184,9 +186,10 @@ def call(name: str, args: dict, cwd: str) -> str:
             if name == "network_invite":
                 projects = args.get("projects") or ""
                 projects = "*" if str(projects).strip() == "*" else [p.strip() for p in str(projects).split(",") if p.strip()]
-                path = network.invite(args["name"], args.get("owner") or "colleague", projects)
+                path = network.invite(args["name"], args.get("owner") or "colleague", projects,
+                                      share=args.get("share") or "")
                 return (f"установщик: {path}\nОтправьте этот файл; на том компьютере — двойной щелчок и согласие на права "
-                        "администратора. Отозвать — network_revoke.")
+                        f"администратора. Или одной строкой для PowerShell: {path[:-4]}.txt. Отозвать — network_revoke.")
         row = project_for(con, args.get("project"), cwd)
         cfg = conf.load_project_config(row["path"], row["name"])
         if name == "status":
