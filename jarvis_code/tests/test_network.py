@@ -228,3 +228,36 @@ def test_a_worker_offers_its_free_zen_models_and_the_slot_uses_them(env, monkeyp
     used.clear()
     orchestrator.attempt(con, p, cfg, db.task_row(con, row["id"]), executor=device, log=lambda *_: None)
     assert used == ["m1"]                                    # the owner's choice of brain is not widened
+
+
+def test_an_old_invitation_installs_the_newest_installer(net):
+    con, tmp, wid, whome, path = net
+    import urllib.error
+    import urllib.request
+    port = network.config()["port"]
+    text = Path(path).read_bytes().decode("utf-8")
+    token = json.loads(base64.b64decode(text.split("set JARVIS_INVITE=")[1].split("\r\n")[0]))["token"]
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/setup", headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        served = r.read().decode("utf-8")
+    assert served == Path(network.SETUP).read_text(encoding="utf-8")
+    assert "JARVIS_SETUP_FRESH" in served                       # the invitation's copy hops to it once
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/setup"), timeout=10)
+    assert e.value.code == 401
+
+
+def test_the_jarvis_window_invites_lists_and_revokes_without_claude(env, monkeypatch, tmp_path):
+    from jarvis_code import mcp_server
+    con, tmp = env
+    monkeypatch.setattr(network, "tailnet_address", lambda: "127.0.0.1")
+    names = {t["name"] for t in mcp_server.tool_list()}
+    assert {"network_invite", "network_status", "network_revoke"} <= names
+    out = mcp_server.call("network_invite", {"name": "ПК Пети", "projects": "demo", "owner": "colleague"}, str(tmp_path))
+    path = out.split("установщик: ")[1].split("\n")[0]
+    assert Path(path).exists() and path.endswith(".cmd")
+    wid = next(iter(network.config()["workers"]))
+    assert network.config()["workers"][wid]["projects"] == ["demo"]
+    assert "не подключался" in mcp_server.call("network_status", {}, str(tmp_path))
+    assert "отозвано" in mcp_server.call("network_revoke", {"worker": wid}, str(tmp_path))
+    assert network.config()["workers"] == {}

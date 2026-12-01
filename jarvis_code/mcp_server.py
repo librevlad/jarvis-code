@@ -120,6 +120,16 @@ P_PROJECT = {"type": "string", "description": "имя проекта JARVIS Code
 P_BRAIN = {"type": "string", "description": "мозг задач: heretic (120B на Modal), abliterated (локальная), "
                                             "big-pickle, deepseek, smart; несколько через запятую"}
 TOOLS = [
+    ("network_invite", "Пригласить компьютер в JARVIS Network (коллегу или своё устройство): вернёт путь к установщику "
+                       "(.cmd) — его отправляют человеку, на том компьютере двойной щелчок. projects — проекты, которые "
+                       "это устройство получит, через запятую (или *); без проектов устройство подключится, но задач не "
+                       "возьмёт. Спроси владельца, какие проекты дать.",
+     {"name": {"type": "string", "description": "имя устройства или человека, например «ПК Пети»"},
+      "projects": {"type": "string"}, "owner": {"type": "string", "description": "чьё устройство: family, colleague…"}},
+     ["name"]),
+    ("network_status", "Кто в JARVIS Network: устройства, на связи ли, их модели и ресурсы, проекты.", {}, []),
+    ("network_revoke", "Отозвать приглашение устройства: его ключ сразу перестаёт действовать.",
+     {"worker": {"type": "string", "description": "id из network_status"}}, ["worker"]),
     ("status", "Что с проектом: задачи, кто их делает, что ждёт владельца и почему, черновики планов.",
      {"project": P_PROJECT}, []),
     ("plan", "Составить план по просьбе владельца (Planner: контекст проекта, задачи с приёмочными тестами, проверка "
@@ -161,6 +171,19 @@ def call(name: str, args: dict, cwd: str) -> str:
         if name == "new":
             row = project.create(con, args["name"], args["idea"], args.get("path"))
             return f"проект {args['name']}: {row['path']}"
+        if name.startswith("network_"):                     # JARVIS Network: devices, not a project
+            from . import network
+            if name == "network_status":
+                return "\n".join(network.status_lines()) or "устройств в сети нет"
+            if name == "network_revoke":
+                wid = args.get("worker") or ""
+                return f"приглашение {wid} отозвано" if network.revoke(wid) else f"нет приглашения {wid}"
+            if name == "network_invite":
+                projects = args.get("projects") or ""
+                projects = "*" if str(projects).strip() == "*" else [p.strip() for p in str(projects).split(",") if p.strip()]
+                path = network.invite(args["name"], args.get("owner") or "colleague", projects)
+                return (f"установщик: {path}\nОтправьте этот файл; на том компьютере — двойной щелчок и согласие на права "
+                        "администратора. Отозвать — network_revoke.")
         row = project_for(con, args.get("project"), cwd)
         cfg = conf.load_project_config(row["path"], row["name"])
         if name == "status":

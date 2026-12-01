@@ -65,6 +65,21 @@ for ($i = 0; $i -lt 30 -and -not $ok; $i++) {
 if (-not $ok) { throw "Мастер JARVIS $($inv.master) не отвечает. Проверьте, что ноутбук владельца включён и в сети Tailscale, и запустите установщик ещё раз." }
 Done 'Мастер JARVIS отвечает.'
 
+# The installer inside an invitation is the one of the day it was made; the master has the newest. Run that one
+# (once: the variable stops a second hop); if it cannot be fetched, this one goes on.
+if (-not $env:JARVIS_SETUP_FRESH) {
+    try {
+        $fresh = (Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$($inv.master)/v1/setup" -TimeoutSec 60).Content
+        if ($fresh -is [byte[]]) { $fresh = [Text.Encoding]::UTF8.GetString($fresh) }
+        if ($fresh -and $fresh.Length -gt 1000) {
+            $env:JARVIS_SETUP_FRESH = '1'
+            Say 'Беру свежую версию установщика у мастера…'
+            Invoke-Expression $fresh
+            return
+        }
+    } catch { Say 'Свежую версию установщика взять не вышло — продолжаю этой.' }
+}
+
 # 3. The worker's code from the master (git archive of jarvis_code) and OpenCode for it.
 New-Item -ItemType Directory -Force -Path "$root\kit", "$root\agent", "$root\logs", "$root\work" | Out-Null
 $zip = "$root\kit\download.zip"
