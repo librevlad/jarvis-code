@@ -1123,3 +1123,17 @@ def test_conf_load_project_config_normalizes_mode(tmp_path, monkeypatch):
     assert loaded["mode"] == "deep"
     assert loaded["timeouts"]["test"] == 71
     assert loaded["timeouts"]["executor"] == before["timeouts"]["executor"]
+
+
+def test_task_kind_invalid_argparse_returns_2_and_does_not_add_task(env):
+    import contextlib, io
+    con, tmp = env
+    p = project.create(con, "demo", "x", str(tmp / "demo"))
+    before = con.execute("select count(*) from task where project_id=?", (p["id"],)).fetchone()[0]
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = cli.main(["task", "demo", "bad-kind", "--title", "t", "--goal", "g", "--kind", "nope"])
+    assert rc == 2
+    assert "error" in err.getvalue().lower() or "invalid choice" in err.getvalue().lower()
+    after = con.execute("select count(*) from task where project_id=?", (p["id"],)).fetchone()[0]
+    assert before == after

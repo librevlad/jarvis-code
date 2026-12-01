@@ -86,3 +86,10 @@ def test_server_speaks_json_lines_over_stdio(env):
                        env=dict(os.environ, PYTHONPATH=ROOT, JC_PROFILE=conf.PROFILE))
     replies = [json.loads(line) for line in p.stdout.decode("utf-8").splitlines() if line.strip()]
     assert [r["id"] for r in replies] == [1, 2] and replies[1]["result"]["tools"]
+
+
+def test_stats_tool_invalid_by_raises_valueerror(env):
+    import pytest
+    cwd = str(env / "calc")
+    with pytest.raises(ValueError, match="by"):
+        mcp_server.call("stats", {"by": "bad"}, cwd)
