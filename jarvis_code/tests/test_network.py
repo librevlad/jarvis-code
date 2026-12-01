@@ -24,14 +24,14 @@ def net(env, monkeypatch, tmp_path):
     port = srv.server_address[1]
     network.save_config({"port": port, "workers": {}})
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    path = network.invite("ПК Насти", owner="family", projects=["demo"], out_dir=str(tmp_path / "inv"))
+    path = network.invite("Домашний ПК", owner="family", projects=["demo"], out_dir=str(tmp_path / "inv"))
     text = Path(path).read_bytes().decode("utf-8")
     inv = json.loads(base64.b64decode(text.split("set JARVIS_INVITE=")[1].split("\r\n")[0]))
     wid, token = inv["worker"], inv["token"]
     whome = tmp_path / "worker"
     (whome / "kit").mkdir(parents=True)
     (whome / "kit" / "current.txt").write_text(network.code_version(), encoding="utf-8")
-    (whome / "worker.json").write_text("﻿" + json.dumps({"name": "ПК Насти", "models": ["m1", "m2"], "masters": [
+    (whome / "worker.json").write_text("﻿" + json.dumps({"name": "Домашний ПК", "models": ["m1", "m2"], "masters": [
         {"url": f"http://127.0.0.1:{port}", "token": token, "worker": wid}]}), encoding="utf-8")   # with a BOM
     yield con, tmp, wid, whome, path
     srv.shutdown()
@@ -323,7 +323,7 @@ def test_the_one_line_invitation_fits_a_chat_message_and_parses(env, monkeypatch
     setup = tmp_path / "setup.ps1"
     setup.write_text(Path(network.SETUP).read_text(encoding="utf-8"), encoding="utf-8-sig")
     assert ps_parse_errors(setup) == "0"
-    plain = network.invite("ПК Насти", owner="family", projects=["demo"], out_dir=str(tmp_path))
+    plain = network.invite("Домашний ПК", owner="family", projects=["demo"], out_dir=str(tmp_path))
     text = Path(plain).read_bytes().decode("utf-8")
     assert json.loads(base64.b64decode(text.split("set JARVIS_INVITE=")[1].split("\r\n")[0]))["master"] \
         == "http://laptop.tail1.ts.net:18400"                    # inside the owner's tailnet — the name, as before

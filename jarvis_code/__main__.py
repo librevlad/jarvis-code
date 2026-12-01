@@ -139,7 +139,7 @@ def main(argv=None) -> int:
     s.add_argument("--worker", default="", help="слот JARVIS Network: попытки выполняет это устройство")
     s = sub.add_parser("network", help="JARVIS Network: сервис мастера, приглашения воркеров, кто на связи")
     s.add_argument("action", choices=("serve", "invite", "status", "revoke"))
-    s.add_argument("name", nargs="?", help="для invite: имя устройства, например «ПК Насти»")
+    s.add_argument("name", nargs="?", help="для invite: имя устройства, например «Домашний ПК»")
     s.add_argument("--owner", default="owner", help="чьё устройство: owner, family или имя коллеги")
     s.add_argument("--projects", default="", help="проекты, которые получает воркер: через запятую или *")
     s.add_argument("--tailscale-key", default="", help="ключ авторизации Tailscale: вход в сеть без логина")
