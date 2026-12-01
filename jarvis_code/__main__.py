@@ -134,6 +134,8 @@ def main(argv=None) -> int:
     s.add_argument("--max-files", type=int); s.add_argument("--max-lines", type=int)
     s.add_argument("--critical", action="store_true", help="второе мнение обязательно")
     s.add_argument("--models", help="мозг этой задачи: heretic, abliterated, big-pickle, … через запятую")
+    s.add_argument("--kind", choices=("feature", "fix", "refactor", "test", "docs", "chore"), default="feature",
+                  help="тип задачи")
     s = sub.add_parser("run")
     s.add_argument("name"); s.add_argument("--task"); s.add_argument("--max", type=int); s.add_argument("--log")
     s.add_argument("--worker", default="", help="слот JARVIS Network: попытки выполняет это устройство")
@@ -152,7 +154,9 @@ def main(argv=None) -> int:
         sub.add_parser(c).add_argument("name")
     s = sub.add_parser("retry")
     s.add_argument("name"); s.add_argument("key"); s.add_argument("--extra", type=int, default=2)
-    sub.add_parser("stats")
+    s = sub.add_parser("stats")
+    s.add_argument("--project", help="имя проекта; по умолчанию — все проекты")
+    s.add_argument("--by", default=None, help="измерения через запятую: model,kind,lang,project")
     s = sub.add_parser("control", help="управляющий цикл: один заход (его зовёт автопилот каждые 10 минут)")
     s.add_argument("name")
     s.add_argument("--adopt", help="принять уже открытые задачи проекта как текущую цель с этим текстом")
@@ -162,7 +166,10 @@ def main(argv=None) -> int:
     s.add_argument("path", nargs="?", default=".")
     s.add_argument("--brain", help="мозг окна: heretic, abliterated, big-pickle, … (по умолчанию Big Pickle)")
     sub.add_parser("install", help="поставить команду jarvis-code для PowerShell, cmd и Git Bash")
-    a = ap.parse_args(argv)
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as ex:
+        return int(ex.code) if isinstance(ex.code, int) else 2
     if not a.cmd:
         ap.print_help()
         return 0
@@ -283,7 +290,8 @@ def main(argv=None) -> int:
                 raise ValueError(f"нет проекта {a.name}")
             limits = {k: v for k, v in (("files", a.max_files), ("lines", a.max_lines)) if v}
             project.add_task(con, p, a.key, a.title, a.goal, _list(a.files), _list(a.accept), _list(a.depends),
-                             a.budget, a.allow_deps, a.per_model, limits, a.critical, models=_list(a.models))
+                             a.budget, a.allow_deps, a.per_model, limits, a.critical, models=_list(a.models),
+                             kind=a.kind)
             print(f"задача {a.key} добавлена")
         elif a.cmd == "run":
             if a.log:
@@ -337,10 +345,8 @@ def main(argv=None) -> int:
             orchestrator.retry(con, a.name, a.key, a.extra)
             print(f"задаче {a.key} даны ещё {a.extra} попытки")
         elif a.cmd == "stats":
-            for r in con.execute("select * from model_stat order by passed*1.0/max(tries,1) desc, tries desc"):
-                rate = r["passed"] / r["tries"] if r["tries"] else 0
-                print(f"{r['model']:<40} {r['role']:<9} попыток {r['tries']:>3}  принято {rate:>4.0%}  с первой {r['first_pass']:>3}"
-                      f"  ошибок {r['errors']:>3}  в среднем {r['secs'] / max(r['tries'], 1):>5.0f} с")
+            from .mcp_server import stats_text
+            print(stats_text(con, project=a.project, by=a.by))
         return 0
     except (ValueError, orchestrator.Locked, RuntimeError, planner.PlanError) as ex:
         print(f"ошибка: {ex}", file=sys.stderr)

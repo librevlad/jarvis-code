@@ -117,6 +117,68 @@ def status_text(con, row) -> str:
         lines.append(f"черновики планов, ждут утверждения: {', '.join(d['id'] for d in drafts)}")
     return "\n".join(lines)
 
+_DIM_HEADERS = {"model": "модель", "kind": "тип", "lang": "язык", "project": "проект"}
+_NUM_HEADERS = [("attempts", "попыток"), ("accepted", "принято"), ("%", "%"),
+                ("first_try", "с первой"), ("rejected_gates", "отклонено проверками"),
+                ("rejected_review", "вторым мнением"), ("errors", "ошибок"),
+                ("avg_min", "мин"), ("avg_tokens", "токены")]
+
+
+def _fmt_tokens(value) -> str:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if f == int(f):
+        return str(int(f))
+    return repr(f)
+
+
+def stats_text(con, project=None, by=("model", "kind", "lang")) -> str:
+    if by is None:
+        dims = ["model", "kind", "lang"]
+    elif isinstance(by, str):
+        dims = [x.strip() for x in by.split(",") if x.strip()]
+    else:
+        try:
+            dims = list(by)
+        except TypeError:
+            raise ValueError("by must be an iterable of dimensions")
+    rows = db.model_stats(con, project=project, by=dims)
+
+    lines = []
+    if not rows:
+        lines.append("Нет данных")
+    else:
+        header = [_DIM_HEADERS[d] for d in dims] + [h for _, h in _NUM_HEADERS]
+        lines.append("  ".join(header))
+        for r in rows:
+            cells = [str(r[d]) for d in dims]
+            pct = (r["accepted"] / r["attempts"] * 100) if r["attempts"] else 0.0
+            cells += [
+                str(r["attempts"]),
+                str(r["accepted"]),
+                f"{pct:.0f}%",
+                str(r["first_try"]),
+                str(r["rejected_gates"]),
+                str(r["rejected_review"]),
+                str(r["errors"]),
+                f"{r['avg_min']:.1f}",
+                _fmt_tokens(r["avg_tokens"]),
+            ]
+            lines.append("  ".join(cells))
+
+    reviewers = [r for r in con.execute(
+        "select * from model_stat where role='reviewer' order by passed*1.0/max(tries,1) desc, tries desc")]
+    if reviewers:
+        lines.append("глобально (все проекты):")
+        for r in reviewers:
+            rate = r["passed"] / r["tries"] if r["tries"] else 0
+            lines.append(f"{r['model']:<40} {r['role']:<9} попыток {r['tries']:>3}  принято {rate:>4.0%}  "
+                         f"с первой {r['first_pass']:>3}  ошибок {r['errors']:>3}  "
+                         f"в среднем {r['secs'] / max(r['tries'], 1):>5.0f} с")
+    return "\n".join(lines)
+
 
 # ---- tools -------------------------------------------------------------------------------------------------------
 P_PROJECT = {"type": "string", "description": "имя проекта JARVIS Code; по умолчанию — проект текущей папки"}
@@ -161,6 +223,10 @@ TOOLS = [
     ("new", "Новый проект с нуля в своей папке.",
      {"name": {"type": "string"}, "idea": {"type": "string"},
       "path": {"type": "string", "description": "папка; по умолчанию C:\\work\\<имя>"}}, ["name", "idea"]),
+     ("stats", "Счёт моделей по попыткам: таблица по выбранным измерениям.",
+      {"project": P_PROJECT,
+       "by": {"type": "string", "description": "измерения через запятую: model,kind,lang,project (по умолчанию model,kind,lang)"}},
+      []),
 ]
 
 
@@ -190,6 +256,10 @@ def call(name: str, args: dict, cwd: str) -> str:
                                       share=args.get("share") or "")
                 return (f"установщик: {path}\nОтправьте этот файл; на том компьютере — двойной щелчок и согласие на права "
                         f"администратора. Или одной строкой для PowerShell: {path[:-4]}.txt. Отозвать — network_revoke.")
+        if name == "stats":
+            by = args.get("by")
+            return stats_text(con, project=args.get("project"),
+                             by=by if by is not None else ("model", "kind", "lang"))
         row = project_for(con, args.get("project"), cwd)
         cfg = conf.load_project_config(row["path"], row["name"])
         if name == "status":
