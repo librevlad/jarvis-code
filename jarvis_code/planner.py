@@ -27,7 +27,7 @@ import uuid
 from . import conf, context, db, gates, gitops, procs, project, review, runner
 
 DEFAULT_PLANNERS = ["codex", "swarm/smart", "opencode/big-pickle"]
-DEFAULT_CRITICS = ["swarm/smart", "opencode/deepseek-v4.1-flash-free", "codex"]
+DEFAULT_CRITICS = ["swarm/smart", "opencode/big-pickle", "opencode/deepseek-v4.1-flash-free", "codex"]
 MAX_LIMIT = {"files": 20, "lines": 1500}
 # Типы задач. Отсутствие "kind" у задачи означает feature; иное явное значение — ошибка плана.
 KINDS = ("feature", "fix", "refactor", "test", "docs", "chore")
@@ -428,8 +428,8 @@ def fix_prompt(base: str, answer: str, problems: list) -> str:
 
 
 def critique(request: str, plan: dict, ctx: str, model: str, wt: str, timeout: int, e, asker) -> dict:
-    prompt = (f"# Просьба владельца\n{request}\n\n# План\n```json\n{json.dumps(plan, ensure_ascii=False, indent=1)[:40000]}\n```"
-              f"\n\n# Проект (сокращённо)\n{ctx[:20000]}\n\n# Как проверять\n{CRITIC_GUIDE}\n\n# Формат ответа\n{review.FORMAT}")
+    prompt = (f"# Просьба владельца\n{request}\n\n# План\n```json\n{json.dumps(plan, ensure_ascii=False, indent=1)}\n```"
+              f"\n\n# Проект (сокращённо)\n{ctx[:6000]}\n\n# Как проверять\n{CRITIC_GUIDE}\n\n# Формат ответа\n{review.FORMAT}")
     text = asker(model, prompt, wt, timeout, e, review.SYSTEM)
     return {**review.parse(text), "model": model, "text": text[-3000:]}
 
@@ -512,14 +512,17 @@ def make(con, prow, request: str, cfg: dict, asker=None, red_check=None, log=pri
             continue
         critic = None
         critics = [c for c in (cfg.get("critics") or DEFAULT_CRITICS) if c != model]
+        critic_cfg = cfg.get("timeouts") or {}
         for cm in critics:
             left = int(deadline - time.monotonic())
             if left < 60:
                 history.append("критик: общий предел планирования исчерпан, план без критика")
                 break
             # a critic gets less time than the planner: it reads a plan, not the whole project (30.11: the swarm's
-            # critic took most of an hour and planning stalled)
-            critic_timeout = min(int((cfg.get("timeouts") or {}).get("critic", 300)), left)
+            # critic took most of an hour and planning stalled); OpenCode models get their own limit
+            own_timeout = int(critic_cfg.get("critic_opencode", 600) if cm.startswith("opencode/")
+                              else critic_cfg.get("critic", 300))
+            critic_timeout = min(own_timeout, left)
             log(f"критик {cm} (до {critic_timeout} с)")
             try:
                 critic = critique(request, plan, ctx, cm, integ, critic_timeout, e, asker)

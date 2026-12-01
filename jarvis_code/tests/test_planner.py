@@ -164,6 +164,41 @@ def test_critic_fix_gets_one_revision_that_must_pass_the_checks(env):
     assert draft["critic"]["verdict"] == "fix" and any("после критика" in h for h in draft["history"])
 
 
+def test_critic_call_is_limited_by_the_remaining_planning_time(env, monkeypatch):
+    con, p = env
+    monkeypatch.setattr(planner.time, "monotonic", lambda: 0.0)
+    cfg = cfg_of(p, timeouts={"plan": 900, "plan_total": 100})
+    answer = plan_text([MUL_TASK], {MUL_TASK["accept"][0]: MUL_TEST})
+    calls = []
+
+    def asker(model, prompt, wt, timeout, e, system):
+        if system == planner.SYSTEM:
+            return answer
+        calls.append((model, timeout))
+        return ACCEPT_VERDICT
+
+    planner.make(con, p, "умножение", cfg, asker=asker, red_check=lambda *a: [], log=lambda *_: None)
+    assert calls == [("cr/x", 100)]          # the critic may not outlive the overall planning limit
+
+
+def test_blank_critic_answer_moves_to_the_next_candidate_once(env):
+    con, p = env
+    cfg = cfg_of(p)
+    cfg["critics"] = ["cr/x", "cr/y"]
+    answer = plan_text([MUL_TASK], {MUL_TASK["accept"][0]: MUL_TEST})
+    calls = []
+
+    def asker(model, prompt, wt, timeout, e, system):
+        if system == planner.SYSTEM:
+            return answer
+        calls.append(model)
+        return "   \n" if model == "cr/x" else ACCEPT_VERDICT
+
+    draft = planner.make(con, p, "умножение", cfg, asker=asker, red_check=lambda *a: [], log=lambda *_: None)
+    assert calls == ["cr/x", "cr/y"]         # one pass over the blank answer, not a second round for it
+    assert draft["critic"]["model"] == "cr/y"
+
+
 def test_stuck_task_is_split_once_and_its_dependents_follow_the_last_part(env):
     con, p = env
     project.import_plan(con, p, {

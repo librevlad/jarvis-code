@@ -77,7 +77,8 @@ DEFAULT_APPEND_ONLY = ["**/HANDOFF.md", "**/*.jsonl", "**/Отчёты*.md", "do
 DEFAULT_LIMITS = {"files": 8, "lines": 400}            # a task may set its own in the plan ("limits")
 DEFAULT_BUDGET = 4                                     # attempts per task, whatever the models
 DEFAULT_PER_MODEL = 2                                  # attempts one model may spend on one task
-DEFAULT_TIMEOUTS = {"executor": 1200, "test": 900, "build": 600, "review": 600}
+DEFAULT_TIMEOUTS = {"executor": 1200, "test": 900, "build": 600, "review": 600,
+                    "plan": 900, "plan_total": 1800, "critic": 300, "critic_opencode": 600}
 MERGE_MODES = ("owner", "auto")      # owner, 30.11.2026: "по умолчанию по моему слову но и режим сама"
 
 # Modes of a project/task: a single overlay applied on top of the project config. NORMAL is empty.
