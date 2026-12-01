@@ -229,3 +229,48 @@ def test_split_last_part_really_runs_the_original_test_and_is_not_accepted_while
     hard2 = [t for t in db.tasks(con, p["id"]) if t["key"] == "hard-2"][0]
     feedback = db.attempts(con, hard2["id"])[0]["feedback"]
     assert "test_hard.py" in feedback and "test_hard_mul.py" not in feedback
+
+
+def _red_recorder():
+    calls = []
+
+    def red_check(*args):
+        calls.append(args)
+        return []
+
+    return calls, red_check
+
+
+def test_acceptance_file_without_a_task_is_rejected_before_red_check(tmp_path):
+    (tmp_path / "calc.py").write_text(ADD, encoding="utf-8")
+    used, orphan = "tests/acceptance/test_add.py", "tests/acceptance/test_orphan.py"
+    plan = {"tasks": [dict(MUL_TASK, key="add", accept=[used])],
+            "acceptance_files": {used: ADD_TEST, orphan: "def test_orphan():\n    assert False\n"}}
+    calls, red_check = _red_recorder()
+    problems = planner.validate(plan, str(tmp_path), {"protected": []}, set(), red_check=red_check)
+    assert any(orphan in p for p in problems)
+    assert calls == []                                  # structural error stops before the red check
+    del plan["acceptance_files"][orphan]                # the fix is to drop the unused file
+    assert planner.validate(plan, str(tmp_path), {"protected": []}, set(), red_check=red_check) == []
+    assert len(calls) == 1
+
+
+def test_acceptance_file_shared_by_two_tasks_is_not_extra(tmp_path):
+    (tmp_path / "calc.py").write_text(ADD, encoding="utf-8")
+    shared = "tests/acceptance/test_add.py"
+    plan = {"tasks": [{"key": "one", "goal": "первая", "files": ["calc.py"], "accept": [shared]},
+                      {"key": "two", "goal": "вторая", "files": ["calc.py"], "accept": [shared]}],
+            "acceptance_files": {shared: ADD_TEST}}
+    calls, red_check = _red_recorder()
+    assert planner.validate(plan, str(tmp_path), {"protected": []}, set(), red_check=red_check) == []
+    assert len(calls) == 1
+
+
+def test_accept_without_text_is_still_rejected(tmp_path):
+    (tmp_path / "calc.py").write_text(ADD, encoding="utf-8")
+    plan = {"tasks": [dict(MUL_TASK, key="add", accept=["tests/acceptance/test_missing.py"])],
+            "acceptance_files": {}}
+    calls, red_check = _red_recorder()
+    problems = planner.validate(plan, str(tmp_path), {"protected": []}, set(), red_check=red_check)
+    assert any("test_missing.py" in p and "acceptance_files" in p for p in problems)
+    assert calls == []
