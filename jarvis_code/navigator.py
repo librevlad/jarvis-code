@@ -18,6 +18,7 @@ import re
 import subprocess
 import threading
 import time
+import urllib.request
 
 from . import conf, procs, runner
 
@@ -213,7 +214,8 @@ BRIEF = """Ты — штурман JARVIS Code: системы, которая �
 лучшее — и подталкивать систему постоянно улучшать себя: скорость, стоимость, качество, регламент.
 
 Правила разговора:
-- Опирайся только на показанные факты; чего не хватает — спроси.
+- Опирайся только на показанные факты и на код проекта по ссылке на GitHub, если она дана: нужные файлы читай там
+  сам; чего не хватает — спроси.
 - Не соглашайся из вежливости: согласие — это когда возражений по существу не осталось.
 - Каждый ответ заканчивай строго так:
 ВЕРДИКТ: согласен | не согласен
@@ -222,3 +224,48 @@ BRIEF = """Ты — штурман JARVIS Code: системы, которая �
 """
 
 FORMAT_REMINDER = "\n\n(Ответ закончи строками ВЕРДИКТ / ЗАМЕЧАНИЯ / ПРЕДЛОЖЕНИЕ.)"
+
+GITHUB = re.compile(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
+
+
+def public_repo(path: str, opener=None) -> dict:
+    """The project's repository on GitHub when it is public — {"url", "branch", "commit", "link"} — else {}.
+    ChatGPT reads public repositories itself (owner, 1.12.2026: «если в проекте ведется работа над репозиторием,
+    который публичный, то когда советуешься с ChatGPT, можно давать ссылку на GitHub, и это будет лучше, чем
+    закидывать ему архив каждый раз»). Public — the GitHub API answers without a key with "private": false; the
+    commit — the head of its default branch there, the code ChatGPT will see. Offline or private — {}."""
+    try:
+        remote = subprocess.run(["git", "remote", "get-url", "origin"], cwd=path, capture_output=True, text=True,
+                                timeout=20, creationflags=conf.NO_WINDOW).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    m = GITHUB.search(remote)
+    if not m:
+        return {}
+    opener = opener or urllib.request.urlopen
+    api = f"https://api.github.com/repos/{m.group(1)}/{m.group(2)}"
+
+    def get(url: str) -> dict:
+        req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
+                                                   "User-Agent": "jarvis-code"})
+        with opener(req, timeout=20) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    try:
+        info = get(api)
+        if info.get("private") is not False:
+            return {}
+        branch = info.get("default_branch") or "main"
+        sha = str(get(f"{api}/commits/{branch}").get("sha") or "")
+    except Exception:                                   # noqa: BLE001 — private (404), offline, rate limit
+        return {}
+    url = str(info.get("html_url") or f"https://github.com/{m.group(1)}/{m.group(2)}")
+    return {"url": url, "branch": branch, "commit": sha, "link": f"{url}/tree/{sha}" if sha else url}
+
+
+def repo_line(repo: dict) -> str:
+    if not repo:
+        return ""
+    at = f", коммит {repo['commit'][:8]}" if repo.get("commit") else ""
+    return (f"Код проекта открыт на GitHub: {repo['link']} (ветка {repo['branch']}{at}). Нужные файлы читай там "
+            "сам, не проси прислать; что новее этого коммита — в сообщении.\n\n")

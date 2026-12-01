@@ -519,15 +519,21 @@ def smoke(path: str, name: str) -> str:
 
 def promote(con, prow, cfg: dict, log=print, check=smoke) -> str:
     """The "auto" mode: every accepted task goes into the base branch at once, so the next run already works with
-    it — this is how the live JARVIS Code (C:\\work\\jc-self) improves itself. A task the executors could not do
-    (needs_owner, a split parent) was never merged and does not hold back the rest. The base moved on its own —
-    git refuses the fast-forward; the next run brings the base into the integration branch and tries again.
+    it — this is how the live JARVIS Code (C:\\work\\jarvis-code) improves itself. A task the executors could not
+    do (needs_owner, a split parent) was never merged and does not hold back the rest. The owner's (the architect's)
+    commits on the base made while the run worked come into the integration branch first, as the next run would
+    bring them (1.12.2026: an architect's commit held an accepted task out of the base until the next run); they
+    conflict — nothing changes and the next run tries again.
 
     Rollback: the new code of JARVIS Code that does not start (check) puts the base back where it was, reverts the
     promoted task merges on the integration branch and gives those tasks to the review with the reason."""
     with gitops.integ_lock(prow["name"], wait=1800):     # slots promote one after another
         prev = gitops.head(prow["path"])
         try:
+            integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"],
+                                              project.wt_root(prow["name"]))
+            if gitops.sync_with_base(integ, prow["base"]):
+                log(f"режим «сама»: в ветку интеграции взяты новые коммиты {prow['base']}")
             commit = gitops.accept_to_main(prow["path"], prow["base"], prow["integration"],
                                            shared=not cfg.get("guard_owner_checkout", True))
         except gitops.GitError as ex:

@@ -211,3 +211,63 @@ def test_navigator_waits_for_the_whole_answer_and_never_passes_a_check(monkeypat
         with pytest.raises(navigator.Unavailable, match=word):
             navigator.ask("вопрос", "", 60, browser_factory=lambda: fb)
         assert fb.closed and not any(t[0] == "browser_press_key" for t in fb.tools)
+
+
+def test_a_public_repository_goes_to_the_navigator_as_a_link(loop, monkeypatch):
+    """Owner, 1.12.2026: «ChatGPT умеет читать публичные репозитории на GitHub… можно давать ссылку на GitHub, и это
+    будет лучше, чем закидывать ему архив каждый раз»: the first message of a consultation names the public
+    repository at the commit ChatGPT will see; later rounds do not repeat it; a private one is never linked."""
+    con, p, vault, fake_make = loop
+    seen = []
+
+    def fake_public(path):
+        seen.append(path)
+        return {"url": "https://github.com/o/r", "branch": "main", "commit": "abcdef1234",
+                "link": "https://github.com/o/r/tree/abcdef1234"}
+    monkeypatch.setattr(navigator, "public_repo", fake_public)
+    leaders, nav = Leaders(), Navigator(DISAGREE, AGREE)
+    control.tick("demo", leaders, nav, con=con)
+    assert seen and os.path.normcase(seen[0]) == os.path.normcase(p["path"])
+    first, second = nav.sent[0][0], nav.sent[1][0]
+    assert first.startswith(navigator.BRIEF) and "https://github.com/o/r/tree/abcdef1234" in first
+    assert "коммит abcdef12" in first and "github.com" not in second
+
+
+def test_only_a_public_github_repository_is_linked(tmp_path):
+    import subprocess as sp
+    sp.run(["git", "init", "-q", str(tmp_path)], check=True)
+    calls = []
+
+    class Resp:
+        def __init__(self, data):
+            self.data = data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps(self.data).encode("utf-8")
+
+    def opener(req, timeout=0):
+        calls.append(req.full_url)
+        if req.full_url.endswith("/commits/main"):
+            return Resp({"sha": "abc123"})
+        return Resp({"private": False, "default_branch": "main", "html_url": "https://github.com/o/r"})
+
+    assert navigator.public_repo(str(tmp_path), opener) == {} and not calls        # no remote — no request
+    sp.run(["git", "-C", str(tmp_path), "remote", "add", "origin", "C:/work/local-ai"], check=True)
+    assert navigator.public_repo(str(tmp_path), opener) == {} and not calls        # not GitHub — no request
+    sp.run(["git", "-C", str(tmp_path), "remote", "set-url", "origin", "git@github.com:o/r.git"], check=True)
+    assert navigator.public_repo(str(tmp_path), opener)["link"] == "https://github.com/o/r/tree/abc123"
+    assert calls[0] == "https://api.github.com/repos/o/r"
+
+    def private(req, timeout=0):
+        return Resp({"private": True, "default_branch": "main"})
+    assert navigator.public_repo(str(tmp_path), private) == {}
+
+    def offline(req, timeout=0):
+        raise OSError("нет сети")
+    assert navigator.public_repo(str(tmp_path), offline) == {} and navigator.repo_line({}) == ""

@@ -218,6 +218,28 @@ def test_new_code_that_does_not_start_is_rolled_back(env):
     assert main["prev"] == before and main["check"] == "ok"
 
 
+def test_an_owners_commit_during_the_run_does_not_hold_back_the_accepted_task(env):
+    """1.12.2026: the architect committed to the base while a run worked; the run's next accepted task could not be
+    fast-forwarded and waited for the next run. Now the base comes into the integration branch first: both are in
+    the base at once."""
+    con, tmp = env
+    p = make(con, tmp, [ADD], merge="auto")
+    cfg = conf.load_project_config(p["path"], p["name"])
+    orchestrator.attempt(con, p, cfg, db.tasks(con, p["id"])[0], executor=Fake({"calc.py": GOOD_ADD}),
+                         log=lambda *_: None)
+    Path(p["path"], "NOTES.md").write_text("правка владельца\n", encoding="utf-8")
+    gitops.git(["add", "NOTES.md"], p["path"])
+    gitops.git(["commit", "-q", "-m", "правка владельца во время работы"], p["path"])
+    owner = gitops.head(p["path"])
+    lines = []
+    commit = orchestrator.promote(con, p, cfg, log=lines.append, check=lambda path, name: "")
+    assert commit and gitops.head(p["path"]) == commit
+    assert Path(p["path"], "calc.py").exists() and Path(p["path"], "NOTES.md").exists()
+    import subprocess
+    assert subprocess.run(["git", "merge-base", "--is-ancestor", owner, commit], cwd=p["path"]).returncode == 0
+    assert any("взяты новые коммиты" in line for line in lines)
+
+
 def test_a_router_that_dies_mid_attempt_does_not_spend_the_attempt(env):
     """30.11, asked by the owner: the router goes down while an executor works — half a change, a connection
     error; the attempt does not count and the task waits for the next tick instead of going to the owner."""

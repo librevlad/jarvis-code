@@ -286,8 +286,9 @@ def _consult(st: dict, message: str, wt: str, asker, e, nav, now: float, topic: 
         note(st, "decisions", f"{topic}: решено без штурмана (он недоступен)")
         note(st, "open_questions", f"сверить со штурманом: {topic}")
         return last
+    repo = navigator.repo_line(navigator.public_repo(wt))   # a public repository: a link instead of pasted code
     for rnd in range(1, LIMITS["consult_rounds"] + 1):
-        text = message + navigator.FORMAT_REMINDER
+        text = (repo if rnd == 1 else "") + message + navigator.FORMAT_REMINDER
         if not st["navigator"].get("thread"):
             text = navigator.BRIEF + "\n\n" + text
         try:
