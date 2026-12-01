@@ -257,8 +257,6 @@ def red(plan: dict, wt: str, cfg: dict) -> list:
             with open(full, "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)
         for t in plan["tasks"]:
-            if t.get("allow_green"):
-                continue
             accept = [gates.norm(a) for a in (t.get("accept") or [])]
             problems.extend(_task_red_problems(t, accept, scratch, cfg))
     finally:
@@ -329,11 +327,45 @@ def _task_red_problems(t: dict, accept: list, scratch: str, cfg: dict) -> list:
     problems = []
     valid_red = False
     any_collection = False
+    allow_green = bool(t.get("allow_green"))
     for a in accept:
         res = gates.acceptance_outcomes(python_of(cfg), [a], scratch, timeout)
         rc = res.get("rc")
+        tests = res.get("tests") or ()
+        collection_errors = res.get("collection_errors") or ()
+        if allow_green:
+            if rc is None:
+                problems.append(f"{key}: приёмочные тесты не уложились в {timeout} с: {a}")
+                continue
+            if collection_errors:
+                for ce in collection_errors:
+                    problems.append(f"{key}: ошибка сбора приёмочного теста {a}: {ce.get('message', '')}")
+                continue
+            if rc != 0:
+                problems.append(
+                    f"{key}: allow_green требует rc=0 у приёмочного теста {a}, получен rc={rc}: "
+                    f"{gates.last_lines(res.get('tail') or '', 8)}")
+                continue
+            if not tests:
+                problems.append(f"{key}: в приёмочном тесте {a} нет ни одного теста")
+                continue
+            passed = [tr for tr in tests if tr.get("outcome") == "passed"]
+            bad = [tr for tr in tests if tr.get("outcome") != "passed"]
+            for tr in bad:
+                outcome = tr.get("outcome", "")
+                if outcome in ("skipped", "xfailed"):
+                    problems.append(f"{key}: приёмочный тест пропущен: {a}::{tr['name']}")
+                elif outcome == "error":
+                    problems.append(f"{key}: приёмочный тест не выполнен (ошибка): {a}::{tr['name']}: {tr.get('message', '')}")
+                elif outcome == "failed":
+                    problems.append(f"{key}: приёмочный тест не пройден: {a}::{tr['name']}: {tr.get('message', '')}")
+                else:
+                    problems.append(f"{key}: приёмочный тест имеет недопустимый исход {outcome}: {a}::{tr['name']}")
+            if not passed:
+                problems.append(f"{key}: в приёмочном тесте {a} нет ни одного пройденного теста")
+            continue
         if rc == 0:
-            skipped = [tr for tr in res.get("tests") or () if tr["outcome"] == "skipped"]
+            skipped = [tr for tr in tests if tr["outcome"] == "skipped"]
             for tr in skipped:
                 problems.append(f"{key}: приёмочный тест пропущен: {a}::{tr['name']}")
             if not skipped:
@@ -348,14 +380,14 @@ def _task_red_problems(t: dict, accept: list, scratch: str, cfg: dict) -> list:
         if rc in (3, 4):
             problems.append(f"{key}: pytest завершился с кодом {rc} на приёмочном тесте {a}: {gates.last_lines(res.get('tail') or '', 8)}")
             continue
-        any_collection = bool(res.get("collection_errors"))
-        for ce in res.get("collection_errors") or ():
+        any_collection = bool(collection_errors)
+        for ce in collection_errors:
             mod = _error_module(ce.get("message", ""))
             if mod and mod in modules:
                 valid_red = True                              # collection error naming a task module
             else:
                 problems.append(f"{key}: ошибка сбора приёмочного теста {a}: {ce.get('message', '')}")
-        for tr in res.get("tests") or ():
+        for tr in tests:
             if tr["outcome"] == "failed":
                 if _is_assertion_failure(tr.get("message", "")):
                     valid_red = True                          # a real assertion failure
@@ -366,9 +398,9 @@ def _task_red_problems(t: dict, accept: list, scratch: str, cfg: dict) -> list:
                 problems.append(f"{key}: приёмочный тест пропущен: {a}::{tr['name']}")
             elif tr["outcome"] == "error":
                 problems.append(f"{key}: приёмочный тест не выполнен (ошибка): {a}::{tr['name']}: {tr.get('message', '')}")
-        if not res.get("tests") and not res.get("collection_errors"):
+        if not tests and not collection_errors:
             problems.append(f"{key}: в приёмочном тесте {a} нет ни одного теста")
-    if not valid_red and not any_collection:
+    if not allow_green and not valid_red and not any_collection:
         problems.append(f"{key}: приёмочные тесты не дали ни одного падения на текущем коде")
     return problems
 
@@ -410,6 +442,8 @@ def summary_md(draft: dict) -> str:
             extra.append("после " + ", ".join(t["depends"]))
         if t.get("critical"):
             extra.append("критичная")
+        if t.get("allow_green"):
+            extra.append("без красной проверки")
         if t.get("limits"):
             extra.append("пределы " + json.dumps(t["limits"]))
         lines.append(f"- {t['key']}: {t.get('title', '')} — файлы {', '.join(t.get('files') or [])}"
