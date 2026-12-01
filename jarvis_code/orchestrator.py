@@ -91,6 +91,8 @@ def task_dict(row) -> dict:
         d[k] = db.loads(d.get(k), []) or []
     d["limits"] = db.loads(d.get("limits"), {}) or {}
     d["models"] = conf.resolve_models(db.loads(d.get("models"), []) or [])
+    d["parent_goal"] = str(d.get("parent_goal") or "")            # the common goal, word for word
+    d["parent"] = str(d.get("parent") or "")
     return d
 
 

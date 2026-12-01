@@ -591,15 +591,38 @@ SPLIT = """# Задача не далась исполнителям
 тесты. Последняя зависит от предыдущих. Остальные правила — ниже."""
 
 
+def origin_goal(con, prow, task: dict) -> str:
+    """The goal the whole endeavour started from — what a part of a split task must keep in mind.
+
+    The task's own `parent_goal` if it has one (that is what a split writes into every part). Otherwise — a task
+    recorded before this column existed has only a `parent` — the goal of the oldest ancestor found along the
+    `parent` chain inside the project; a root task keeps its own goal, word for word (spaces and newlines
+    included): the narrow goal of a middle part is not the owner's goal.
+    """
+    rows = {r["key"]: r for r in db.tasks(con, prow["id"])}
+    key, deepest, seen = task.get("key") or "", "", set()
+    while key and key in rows and key not in seen:
+        seen.add(key)
+        row = rows[key]
+        common = str(row["parent_goal"] or "")
+        if common:
+            return common
+        deepest = str(row["goal"] or "")
+        key = str(row["parent"] or "")
+    return deepest
+
+
 def split(con, prow, task: dict, cfg: dict, asker=None, red_check=None, log=print) -> list:
     """Replace a stuck task with smaller ones; returns the new keys or raises PlanError."""
     asker = asker or ask
     with gitops.integ_lock(prow["name"]):
         integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"],
                                           project.wt_root(prow["name"]))
+        gitops.sync_with_base(integ, prow["base"])          # the check looks at the code the owner has now
     tests = []
     for a in task["accept"]:
         tests.append(f"--- {a}\n" + context.read(os.path.join(integ, *a.split("/")), 8000))
+    common_goal = origin_goal(con, prow, task)              # the goal the parts must keep, not the model's words
     fails = [a for a in db.finished_attempts(con, task["id"]) if a["feedback"]][-2:]
     failures = "\n\n".join(f"Попытка {a['n']} ({a['model']}):\n{a['feedback'][:2500]}" for a in fails) or "нет записей"
     taken = {r["key"] for r in db.tasks(con, prow["id"])}
@@ -640,6 +663,7 @@ def split(con, prow, task: dict, cfg: dict, asker=None, red_check=None, log=prin
             if not problems:
                 for t in plan["tasks"]:
                     t["parent"] = task["key"]
+                    t["parent_goal"] = common_goal            # what a model sent here is not trusted
                     t.setdefault("critical", bool(task.get("critical")))
                 own = {k: v for k, v in (plan.get("acceptance_files") or {}).items() if k not in task["accept"]}
                 project.import_plan(con, prow, {"acceptance_files": own, "tasks": plan["tasks"]})

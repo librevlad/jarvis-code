@@ -6,7 +6,7 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from jarvis_code import conf, context, db, gitops, orchestrator, planner, project, review  # noqa: E402
+from jarvis_code import conf, context, db, gitops, orchestrator, packet, planner, project, review  # noqa: E402
 
 ACCEPT_VERDICT = "ВЕРДИКТ: принять\nИСПРАВИТЬ:\nнет\nРИСКИ:\n- мало крайних случаев\n"
 ADD = "def add(a, b):\n    return a + b\n"
@@ -239,6 +239,121 @@ def _red_recorder():
         return []
 
     return calls, red_check
+
+
+def _import_one(con, p, key, goal, accept):
+    project.import_plan(con, p, {"acceptance_files": {accept: "def test_original():\n    assert False\n"},
+                                 "tasks": [{"key": key, "title": key, "goal": goal, "files": ["calc.py"],
+                                            "accept": [accept]}]})
+
+
+def _divide(con, p, parent, cfg):
+    """Split `parent` the way the program does: two parts, the last one keeps the parent's own acceptance tests."""
+    own = "tests/acceptance/test_" + parent["key"].replace("-", "_") + "_part.py"
+    tasks = [{"key": parent["key"] + "-1", "title": "Part", "goal": "Узкая цель", "files": ["calc.py"],
+              "accept": [own]},
+             {"key": parent["key"] + "-2", "title": "Finish", "goal": "Завершить часть", "files": ["calc.py"],
+              "accept": parent["accept"], "depends": [parent["key"] + "-1"]}]
+    asker = Asker([plan_text(tasks, {own: "def test_part():\n    assert False\n"})])
+    planner.split(con, p, parent, cfg, asker=asker, red_check=lambda *a: [], log=lambda *_: None)
+    return [orchestrator.task_dict(r) for r in db.tasks(con, p["id"]) if r["parent"] == parent["key"]]
+
+
+def test_split_writes_the_original_goal_into_every_part_and_into_the_packet(env):
+    con, p = env
+    original = "  Общая цель владельца.\nСохранить все ограничения.  "
+    _import_one(con, p, "origin", original, "tests/acceptance/test_origin_goal.py")
+    cfg = cfg_of(p)
+    parent = orchestrator.task_dict(db.tasks(con, p["id"])[0])
+    children = _divide(con, p, parent, cfg)
+    assert [c["key"] for c in children] == ["origin-1", "origin-2"]
+    for child in children:
+        assert child["parent_goal"] == original                       # word for word, spaces and newlines kept
+        body = packet.build(child, orchestrator.effective(cfg, child), p["path"], [])
+        common = body.split("## Общая цель", 1)[1].split("## Цель", 1)[0]
+        assert parent["key"] in common and original in common
+        assert body.index("## Общая цель") < body.index("## Цель")
+
+
+def test_nested_split_parts_keep_the_same_original_goal(env):
+    con, p = env
+    original = "Цель всего дела: переписать калькулятор."
+    _import_one(con, p, "big", original, "tests/acceptance/test_big_goal.py")
+    cfg = cfg_of(p)
+    parent = orchestrator.task_dict(db.tasks(con, p["id"])[0])
+    children = _divide(con, p, parent, cfg)
+    assert [c["parent_goal"] for c in children] == [original, original]
+    grandchildren = _divide(con, p, children[0], cfg)
+    assert [g["key"] for g in grandchildren] == ["big-1-1", "big-1-2"]
+    # the parent's parent_goal, not its own narrow goal — and never a goal sent by the model
+    assert [g["parent_goal"] for g in grandchildren] == [original, original]
+
+
+def test_split_falls_back_to_the_first_ancestor_when_parent_goal_is_missing(env):
+    con, p = env
+    common = "Цель всего дела."
+    project.import_plan(con, p, {
+        "acceptance_files": {"tests/acceptance/test_old_root.py": "def test_root():\n    assert False\n",
+                             "tests/acceptance/test_old_mid.py": "def test_mid():\n    assert False\n"},
+        "tasks": [{"key": "root", "title": "Root", "goal": common, "files": ["calc.py"],
+                   "accept": ["tests/acceptance/test_old_root.py"]},
+                  {"key": "mid", "title": "Middle", "goal": "Узкая цель середины", "files": ["calc.py"],
+                   "accept": ["tests/acceptance/test_old_mid.py"], "parent": "root"}]})
+    mid = orchestrator.task_dict([r for r in db.tasks(con, p["id"]) if r["key"] == "mid"][0])
+    assert mid["parent"] == "root" and mid["parent_goal"] == ""       # a record from before the column existed
+    children = _divide(con, p, mid, cfg_of(p))
+    assert all(c["parent_goal"] == common for c in children)          # the goal of the first ancestor
+    body = packet.build(mid, orchestrator.effective(cfg_of(p), mid), p["path"], [])
+    assert "## Общая цель" not in body                               # no empty section without the common goal
+
+
+def test_parent_goal_survives_a_reconnect(env):
+    con, p = env
+    original = "Общая цель, пережившая переподключение."
+    _import_one(con, p, "keep", original, "tests/acceptance/test_keep_goal.py")
+    _divide(con, p, orchestrator.task_dict(db.tasks(con, p["id"])[0]), cfg_of(p))
+    con.close()
+    again = db.connect(conf.DB_PATH)
+    rows = {r["key"]: r["parent_goal"] for r in db.tasks(again, p["id"])}
+    assert rows["keep-1"] == original and rows["keep-2"] == original
+    again.close()
+
+
+def test_a_root_task_packet_has_no_common_goal_section(env):
+    con, p = env
+    _import_one(con, p, "root", "Цель корневой задачи.", "tests/acceptance/test_root_goal.py")
+    task = orchestrator.task_dict(db.tasks(con, p["id"])[0])
+    body = packet.build(task, orchestrator.effective(cfg_of(p), task), p["path"], [])
+    assert "## Цель" in body and "## Общая цель" not in body
+
+
+def test_parent_goal_migrates_an_old_base_and_keeps_the_tasks(env, tmp_path):
+    import sqlite3
+
+    old = tmp_path / "old_goal.db"
+    con0 = sqlite3.connect(str(old))
+    con0.execute("create table project(id integer primary key, name text, path text, created text, base text, "
+                 "integration text, paused integer)")
+    con0.execute("insert into project values (1,'calc','/tmp/calc','now','main','jc/integration',0)")
+    con0.execute("create table task(id integer primary key, project_id integer, key text, title text, goal text, "
+                 "accept text, files text, depends text, allow_deps integer, budget integer, state text, why text, "
+                 "created text, updated text)")
+    con0.execute("insert into task values (1,1,'t','t','g','[]','[]','[]',0,3,'ready','','now','now')")
+    con0.execute("create table event(id integer primary key, at text, project_id integer, task_id integer, "
+                 "attempt_id integer, kind text, data text)")
+    con0.execute("insert into event values (1,'now',1,1,null,'state','{}')")
+    con0.commit()
+    con0.close()
+    con1 = db.connect(str(old))
+    row = dict(con1.execute("select * from task where id=1").fetchone())
+    assert row["goal"] == "g" and row["parent_goal"] == "" and row["parent"] == ""
+    assert con1.execute("select count(*) as n from event").fetchone()["n"] == 1
+    con1.close()
+    con2 = db.connect(str(old))                                     # opening it again adds nothing, loses nothing
+    row2 = dict(con2.execute("select * from task where id=1").fetchone())
+    assert row2["goal"] == "g" and row2["parent_goal"] == ""
+    assert con2.execute("select count(*) as n from task").fetchone()["n"] == 1
+    con2.close()
 
 
 def test_acceptance_file_without_a_task_is_rejected_before_red_check(tmp_path):

@@ -98,6 +98,7 @@ MIGRATIONS = [
     ("task", "critical", "integer not null default 0"),       # second opinion required, never best effort
     ("task", "replans", "integer not null default 0"),        # how many times the planner split this task
     ("task", "parent", "text not null default ''"),           # the task this one was split from
+    ("task", "parent_goal", "text not null default ''"),      # the goal the whole endeavour started from (a split part)
     ("task", "models", "text not null default '[]'"),         # the task's own brains, instead of the project's
     # JARVIS Network: several runs (slots) of one project at once — who holds a task, who made an attempt
     ("task", "claim_pid", "integer not null default 0"),      # the run (process) that holds the task now
