@@ -580,6 +580,7 @@ def approve(con, prow, draft_id: str | None = None) -> dict:
 SPLIT = """# Задача не далась исполнителям
 Ключ: {key}. Цель: {goal}
 Файлы задачи: {files}
+Файлы каждой части должны соответствовать files исходной задачи, с учётом её шаблонов.
 Её приёмочные тесты (они остаются и должны пройти в конце): {accept}
 {tests}
 
@@ -634,6 +635,14 @@ def split(con, prow, task: dict, cfg: dict, asker=None, red_check=None, log=prin
     timeout = int((cfg.get("timeouts") or {}).get("plan", 900))
     e = runner.env() if asker is ask else None
 
+    # Действующие пределы родителя: проектные, поверх них — пределы родителя;
+    # для отсутствующих проектных значений — обычные пределы 8 файлов / 400 строк.
+    _proj_limits = cfg.get("limits") or {}
+    parent_limits = {"files": _proj_limits.get("files", 8), "lines": _proj_limits.get("lines", 400)}
+    for _k in ("files", "lines"):
+        if (task.get("limits") or {}).get(_k) is not None:
+            parent_limits[_k] = (task.get("limits") or {})[_k]
+
     def check(plan: dict) -> list:
         given = dict(plan.get("acceptance_files") or {})
         for a in task["accept"]:                      # the original tests already exist: let validate see them
@@ -642,6 +651,20 @@ def split(con, prow, task: dict, cfg: dict, asker=None, red_check=None, log=prin
                             red_check or (lambda p, w, c: red({**p, "tasks": [t for t in p["tasks"]
                                                                                if t.get("accept") != task["accept"]]}, w, c)))
         tasks = plan.get("tasks") or []
+        # рамка файлов родителя: каждый files и new_files подзадачи должен соответствовать files родителя
+        parent_files = task.get("files") or []
+        for t in tasks:
+            k = t.get("key")
+            for path in (t.get("files") or []) + (t.get("new_files") or []):
+                if not gates.matches(path, parent_files):
+                    problems.append(f"{k}: файл {gates.norm(path)} вне рамки исходной задачи")
+            child_limits = t.get("limits") or {}
+            if isinstance(child_limits, dict):
+                for lim in ("files", "lines"):
+                    v = child_limits.get(lim)
+                    if v is not None and isinstance(v, int) and not isinstance(v, bool):
+                        if v > parent_limits[lim]:
+                            problems.append(f"{k}: предел {lim}={v} превышает допустимый {parent_limits[lim]}")
         if tasks and sorted(tasks[-1].get("accept") or []) != sorted(task["accept"]):
             problems.append("последняя задача должна получить ровно исходные приёмочные тесты")
         if not 2 <= len(tasks) <= 4:
@@ -665,6 +688,11 @@ def split(con, prow, task: dict, cfg: dict, asker=None, red_check=None, log=prin
                     t["parent"] = task["key"]
                     t["parent_goal"] = common_goal            # what a model sent here is not trusted
                     t.setdefault("critical", bool(task.get("critical")))
+                    # наследование пропущенных пределов от действующего предела родителя (по размерности)
+                    child = t.get("limits") or {}
+                    if not isinstance(child, dict):
+                        child = {}
+                    t["limits"] = {**parent_limits, **child}
                 own = {k: v for k, v in (plan.get("acceptance_files") or {}).items() if k not in task["accept"]}
                 project.import_plan(con, prow, {"acceptance_files": own, "tasks": plan["tasks"]})
                 keys = [t["key"] for t in plan["tasks"]]
