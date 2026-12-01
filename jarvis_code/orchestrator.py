@@ -18,6 +18,37 @@ from . import conf, db, gates, gitops, packet, planner, procs, project, review, 
 DONE = ("accepted", "needs_owner", "waiting_quota", "cancelled")
 NOT_BUDGET = ("interrupted", "quota")
 
+_TSTAMP = re.compile(r"^\[\d{2}:\d{2}:\d{2}\] ")
+
+
+def stamp_line(text):
+    """[ЧЧ:ММ:СС] on every physical line of a journal message, once per line (already stamped lines stay put)."""
+    if not isinstance(text, str):
+        return text
+    stamp = conf.now()[11:19]
+    out = []
+    for part in text.splitlines(keepends=True) or [""]:
+        body = part.rstrip("\r\n")
+        ending = part[len(body):]
+        out.append((body if _TSTAMP.match(body) else f"[{stamp}] {body}") + ending)
+    return "".join(out)
+
+
+def stamped_log(log):
+    """Give the user's callback one [HH:MM:SS] stamp per line, even through recover/attempt/split nested calls.
+
+    The wrapper is marked so a second `run` (or a nested call that already got it) never stamps a line twice; the
+    original callback still receives every message, once, with its type kept for non-strings.
+    """
+    if getattr(log, "_jc_stamped", False):
+        return log
+
+    def write(message):
+        return log(stamp_line(message))
+
+    write._jc_stamped = True
+    return write
+
 
 Locked = gitops.Locked
 
@@ -410,6 +441,7 @@ def run(con, name: str, executor=None, only: str | None = None, max_tasks: int |
     """Lead the project's tasks. With `worker` this run is a JARVIS Network slot: its attempts are executed by
     that device (network.remote), its own lock lets it work next to the other runs of the project, and it stops
     when the device goes away."""
+    log = stamped_log(log)                 # one stamp per event line, also in recover/attempt/split/promote
     prow = db.project(con, name)
     if not prow:
         raise ValueError(f"нет проекта {name}")
