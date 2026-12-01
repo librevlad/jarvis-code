@@ -198,10 +198,17 @@ def _finish(con, aid: int, outcome: str, signature: str = "", gates_info: dict |
 def _after_failure(con, prow, t, models: list, why: str) -> None:
     fin = db.finished_attempts(con, t["id"])
     used = [a for a in fin if a["outcome"] not in NOT_BUDGET]
-    recent = fin[-len(models):]
+    spent = {}
+    for a in used:
+        spent[a["model"]] = spent.get(a["model"], 0) + 1
+    # the models that may still try this task: one that spent its share is out of the ladder, so "every model
+    # answered quota" means every one of these (30.11: the swarm had spent its share, Big Pickle and DeepSeek kept
+    # answering quota, and the task went round 300 times instead of waiting)
+    live = [m for m in models if spent.get(m, 0) < t["per_model"]]
+    recent = fin[-len(live):] if live else []
     exhausted = choose_model(models, [dict(a) for a in fin], t["per_model"]) is None
-    if (len(recent) == len(models) and all(a["outcome"] == "quota" for a in recent)
-            and {a["model"] for a in recent} >= set(models)):
+    if (live and len(recent) == len(live) and all(a["outcome"] == "quota" for a in recent)
+            and {a["model"] for a in recent} >= set(live)):
         db.set_state(con, t["id"], "waiting_quota", "у всех моделей кончились квоты или они недоступны")
         db.event(con, "waiting_quota", prow["id"], t["id"])
     elif len(used) >= t["budget"] or exhausted:
