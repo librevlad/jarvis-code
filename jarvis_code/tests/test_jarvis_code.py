@@ -780,6 +780,71 @@ def test_g2_checks_each_acceptance_file(tmp_path):
     assert tail
 
 
+@pytest.mark.parametrize('rc', [0, 1])
+def test_g2_bare_pytest_does_not_run_acceptance_outcomes(tmp_path, monkeypatch, rc):
+    accept = _write_accept(tmp_path, 'tests/acceptance/a.py', 'def test_ok():\n    assert True\n')
+    absent = 'tests/acceptance/missing.py'
+    commands = []
+
+    def run(cmd, **kwargs):
+        commands.append(cmd)
+        return rc, 'project output'
+
+    def outcomes(*args, **kwargs):
+        raise AssertionError('отдельный прогон без настроенного Python запрещён')
+
+    monkeypatch.setattr(gates.procs, 'run', run)
+    monkeypatch.setattr(gates, 'acceptance_outcomes', outcomes)
+    problems, tail = gates.g2({'accept': [accept, absent]}, {'test': 'pytest -q'}, str(tmp_path))
+    joined = '\n'.join(problems)
+    assert commands == ['pytest -q']
+    assert f'нет приёмочного теста {absent}' in joined      # former existence checks stay
+    assert ('тесты не прошли' in joined) == bool(rc)
+    assert 'project output' in tail
+
+
+def test_g2_explicit_python_with_spaces_keeps_per_file_checks(tmp_path, monkeypatch):
+    good = _write_accept(tmp_path, 'tests/acceptance/a.py', 'def test_ok():\n    assert True\n')
+    no_tests = _write_accept(tmp_path, 'tests/acceptance/b.py', '# no tests\n')
+    skipped = _write_accept(tmp_path, 'tests/acceptance/c.py', '@pytest.mark.skip\ndef test_p(): pass\n')
+    collection = _write_accept(tmp_path, 'tests/acceptance/d.py', 'import jc_missing\n')
+    failed = _write_accept(tmp_path, 'tests/acceptance/e.py', 'def test_p(): assert False\n')
+    python = r'C:\Program Files\Python\python.exe'
+    cfg = {'test': f'"{python}" -m pytest -q -p no:cacheprovider', 'timeouts': {'test': 60}}
+    commands, calls = [], []
+    results = {
+        good: {'tests': [{'name': 'test_ok', 'outcome': 'passed', 'file': good, 'message': ''}],
+               'rc': 0, 'tail': '', 'collection_errors': []},
+        no_tests: {'tests': [], 'rc': 5, 'tail': '', 'collection_errors': []},
+        skipped: {'tests': [{'name': 'test_p', 'outcome': 'skipped', 'file': skipped, 'message': ''}],
+                  'rc': 0, 'tail': '', 'collection_errors': []},
+        collection: {'tests': [], 'rc': 2, 'tail': '',
+                     'collection_errors': [{'file': collection, 'message': 'ModuleNotFoundError: jc_missing'}]},
+        failed: {'tests': [{'name': 'test_p', 'outcome': 'failed', 'file': failed, 'message': 'boom'}],
+                 'rc': 1, 'tail': '', 'collection_errors': []},
+    }
+
+    def run(cmd, **kwargs):
+        commands.append(cmd)
+        return 0, 'main output'
+
+    def outcomes(py, files, cwd, timeout, env=None):
+        calls.append((py, list(files)))
+        return results[files[0]]
+
+    monkeypatch.setattr(gates.procs, 'run', run)
+    monkeypatch.setattr(gates, 'acceptance_outcomes', outcomes)
+    problems, _ = gates.g2({'accept': [good, no_tests, skipped, collection, failed]}, cfg, str(tmp_path))
+    joined = '\n'.join(problems)
+    assert commands == [cfg['test']]
+    assert calls == [(python, [f]) for f in (good, no_tests, skipped, collection, failed)]
+    assert f'приёмочный тест не дал тестов: {no_tests}' in joined
+    assert f'приёмочный тест не выполнен (пропущен): {skipped}::test_p' in joined
+    assert f'ошибка сбора приёмочного теста {collection}: ModuleNotFoundError: jc_missing' in joined
+    assert f'приёмочный тест не пройден: {failed}::test_p: boom' in joined
+    assert not any(good in p for p in problems)
+
+
 def test_g2_keeps_non_pytest_behavior(tmp_path):
     _write_accept(tmp_path, "tests/acceptance/a.py", "def test_good():\n    assert True\n")
     cfg = {"test": "echo done", "timeouts": {"test": 60}}
