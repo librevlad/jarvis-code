@@ -21,7 +21,12 @@ RULES = """\
 
 
 def build(task: dict, cfg: dict, wt: str, history: list) -> str:
-    lines = [f"# Задача {task['key']}: {task['title']}", "", "## Цель", task["goal"].strip(), ""]
+    lines = [f"# Задача {task['key']}: {task['title']}", ""]
+    common = str(task.get("parent_goal") or "")
+    parent = str(task.get("parent") or "")
+    if parent and common:                       # a part of a split task: its own goal serves the whole one
+        lines += [f"## Общая цель (родитель {parent})", common, ""]
+    lines += ["## Цель", task["goal"].strip(), ""]
     accept = task.get("accept") or []
     if accept:
         lines += ["## Условия приёмки", "Задача принята, когда проходят эти тесты (они уже лежат в папке, читай их первыми):"]
