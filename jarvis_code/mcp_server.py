@@ -14,7 +14,7 @@ import subprocess
 import sys
 import traceback
 
-from . import conf, db, orchestrator, planner, procs, project
+from . import conf, control, db, orchestrator, planner, procs, project
 
 PROTOCOL = "2025-06-18"
 
@@ -93,6 +93,9 @@ STATE_WORDS = {"ready": "не начата, ждёт запуска", "rework": 
 def status_text(con, row) -> str:
     lines = [f"проект {row['name']} — {row['path']}, основная ветка {row['base']}"
              + (" — ПАУЗА" if row["paused"] else "")]
+    cycle = control.status_line(row["name"])
+    if cycle:
+        lines.append(cycle)
     pid = running(row["name"])
     tasks = db.tasks(con, row["id"])
     waiting = [t["key"] for t in tasks if t["state"] in ("ready", "rework")]

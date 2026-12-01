@@ -67,6 +67,50 @@ def load(name: str) -> dict:
     return st
 
 
+UNAVAILABLE = "Цикл: состояние недоступно"            # the status line when the state cannot be read
+_SPACES = re.compile(r"\s+")
+
+
+def _inline(text: str, limit: int | None = None) -> str:
+    """One line for the status: a run of whitespace becomes one space, the edges are trimmed, the length is
+    limited to the first characters without an ellipsis."""
+    out = _SPACES.sub(" ", text).strip()
+    return out if limit is None else out[:limit]
+
+
+def status_line(name: str) -> str:
+    """One line about the control loop for `status` (CLI and MCP), read from <profile>/control/<name>.json as it
+    is. No state file — an empty line (nothing to show); an unreadable, broken or wrongly shaped one — «состояние
+    недоступно», never a fresh idle invented over an error. It does not create the folder, does not write the
+    state and does not ask the models or tick the loop."""
+    try:
+        with open(state_path(name), encoding="utf-8") as f:
+            st = json.load(f)
+    except FileNotFoundError:
+        return ""
+    except Exception:                                          # noqa: BLE001 — a status line never raises
+        return UNAVAILABLE
+    if not isinstance(st, dict):
+        return UNAVAILABLE
+    phase, goal = st.get("phase"), st.get("goal")
+    if not isinstance(phase, str) or not _inline(phase):
+        return UNAVAILABLE
+    if goal is None:
+        aim = "нет"
+    elif (isinstance(goal, dict) and isinstance(goal.get("id"), str) and isinstance(goal.get("text"), str)
+          and _inline(goal["id"]) and _inline(goal["text"])):
+        aim = f"{_inline(goal['id'])} — {_inline(goal['text'], 80)}"
+    else:
+        return UNAVAILABLE
+    leader, waiting = st.get("leader", ""), st.get("waiting", "")
+    if not (isinstance(leader, str) and isinstance(waiting, str)):
+        return UNAVAILABLE
+    line = f"Цикл: {_inline(phase)}; цель: {aim}; руководитель: {_inline(leader) or 'не выбран'}"
+    if _inline(waiting):
+        line += f"; ждёт: {_inline(waiting)}"
+    return line
+
+
 def note_path(name: str, cfg: dict) -> str:
     folder = cfg.get("memory") or "Проекты/local-ai"
     return os.path.join(context.VAULT, *folder.split("/"), f"Управление JARVIS Code — {name}.md")
