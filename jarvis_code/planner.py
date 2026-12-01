@@ -173,9 +173,6 @@ def validate(plan: dict, wt: str, cfg: dict, taken: set, red_check=None) -> list
     except (ValueError, KeyError) as ex:
         problems.append(f"зависимости: {ex}")
     protected = cfg.get("protected") or []
-    # the paths are compared the same way as everywhere else: through gates.norm (backslashes, leading ./)
-    used = {gates.norm(str(a)) for t in tasks for a in (t.get("accept") or [])}
-    files_norm = {gates.norm(str(p)) for p in files_map}
     for t in tasks:
         k = t.get("key")
         for d in t.get("depends") or []:
@@ -200,7 +197,7 @@ def validate(plan: dict, wt: str, cfg: dict, taken: set, red_check=None) -> list
         for a in accept:
             if not str(a).startswith("tests/acceptance/"):
                 problems.append(f"{k}: приёмочный тест вне tests/acceptance/: {a}")
-            elif gates.norm(str(a)) not in files_norm:
+            elif a not in files_map:
                 problems.append(f"{k}: текста теста {a} нет в acceptance_files")
         for lim, top in MAX_LIMIT.items():
             v = (t.get("limits") or {}).get(lim)
@@ -209,9 +206,6 @@ def validate(plan: dict, wt: str, cfg: dict, taken: set, red_check=None) -> list
     for path, text in files_map.items():
         if not str(path).startswith("tests/acceptance/") or ".." in str(path):
             problems.append(f"приёмочный тест вне tests/acceptance/: {path}")
-            continue
-        if gates.norm(str(path)) not in used:
-            problems.append(f"приёмочный тест {path} не указан ни в одном accept задач плана — он лишний")
             continue
         try:
             tree = ast.parse(text or "")

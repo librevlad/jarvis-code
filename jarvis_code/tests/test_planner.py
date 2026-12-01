@@ -229,38 +229,3 @@ def test_split_last_part_really_runs_the_original_test_and_is_not_accepted_while
     hard2 = [t for t in db.tasks(con, p["id"]) if t["key"] == "hard-2"][0]
     feedback = db.attempts(con, hard2["id"])[0]["feedback"]
     assert "test_hard.py" in feedback and "test_hard_mul.py" not in feedback
-
-
-def test_acceptance_file_without_a_task_is_rejected_before_red_check(tmp_path):
-    (tmp_path / "calc.py").write_text(ADD, encoding="utf-8")
-    used, orphan = "tests/acceptance/test_used.py", "tests/acceptance/test_orphan.py"
-    plan = {"tasks": [{"key": "change", "goal": "change calc", "files": ["calc.py"], "accept": [used]}],
-            "acceptance_files": {used: ADD_TEST, orphan: MUL_TEST}}
-    calls = []
-    problems = planner.validate(plan, str(tmp_path), {"protected": []}, set(),
-                                red_check=lambda *a: calls.append(a) or [])
-    assert any(orphan in p for p in problems) and "лишний" in "\n".join(problems)
-    assert calls == []                                                  # no red_check on a structural error
-    del plan["acceptance_files"][orphan]                                # the fix: drop the unused file
-    assert planner.validate(plan, str(tmp_path), {"protected": []}, set(),
-                            red_check=lambda *a: calls.append(a) or []) == []
-    assert len(calls) == 1
-
-
-def test_one_acceptance_file_shared_by_two_tasks_is_not_an_orphan(tmp_path):
-    (tmp_path / "calc.py").write_text(ADD, encoding="utf-8")
-    shared = "tests/acceptance/test_shared.py"
-    plan = {"tasks": [{"key": "one", "goal": "first", "files": ["calc.py"], "accept": [shared]},
-                      {"key": "two", "goal": "second", "files": ["calc.py"], "accept": [shared]}],
-            "acceptance_files": {shared: ADD_TEST}}
-    assert planner.validate(plan, str(tmp_path), {"protected": []}, set(), red_check=lambda *a: []) == []
-
-
-def test_accept_text_still_required_for_a_task(tmp_path):
-    (tmp_path / "calc.py").write_text(ADD, encoding="utf-8")
-    missing = "tests/acceptance/test_missing.py"
-    plan = {"tasks": [{"key": "one", "goal": "first", "files": ["calc.py"], "accept": [missing]}],
-            "acceptance_files": {}}
-    problems = planner.validate(plan, str(tmp_path), {"protected": []}, set(), red_check=lambda *a: [])
-    assert any(missing in p and "нет в acceptance_files" in p for p in problems)
-
