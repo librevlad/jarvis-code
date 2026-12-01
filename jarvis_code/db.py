@@ -172,6 +172,117 @@ def score(con, model: str, role: str, passed: bool, first: bool, error: bool, se
                 (int(passed and first), int(passed), int(not passed and not error), int(error), secs, model, role))
 
 
+_ALLOWED_STAT_DIMS = ("model", "kind", "lang", "project")
+_STAT_METRICS = ("attempts", "accepted", "first_try", "rejected_gates",
+                 "rejected_review", "errors", "avg_min", "avg_tokens")
+
+
+def model_stats(con, project=None, by=("model", "kind", "lang")) -> list:
+    # Validate `by`: only known dimensions, no duplicates. Keep the given order.
+    try:
+        dims = list(by)
+    except TypeError:
+        raise ValueError("by must be an iterable of dimensions")
+    if any(not isinstance(d, str) for d in dims):
+        raise ValueError("by must contain dimension names as strings")
+    if len(set(dims)) != len(dims):
+        raise ValueError("by contains duplicate dimensions")
+    for d in dims:
+        if d not in _ALLOWED_STAT_DIMS:
+            raise ValueError(f"unknown dimension in by: {d!r}")
+
+    # Avoid a circular import at module load time: project imports db.
+    from . import project as _project
+
+    sql = ("select a.id as aid, a.task_id as task_id, a.n as n, a.model as model, "
+           "a.outcome as outcome, a.signature as signature, a.secs as secs, "
+           "a.tokens as tokens, a.finished as finished, "
+           "t.kind as kind, t.lang as lang, t.files as files, "
+           "p.name as project_name "
+           "from attempt a join task t on t.id = a.task_id "
+           "left join project p on p.id = t.project_id")
+    params: list = []
+    if project is not None:
+        sql += " where p.name = ?"
+        params.append(project)
+
+    rows = con.execute(sql, params).fetchall()
+
+    # Counted attempts: finished with a non-empty outcome, excluding interrupted/quota.
+    counted = []
+    for r in rows:
+        if not r["finished"]:
+            continue
+        outcome = r["outcome"]
+        if not outcome:
+            continue
+        if outcome in ("interrupted", "quota"):
+            continue
+        counted.append(r)
+
+    # First counted attempt of each whole task, in (n, id) order.
+    first_aid_by_task: dict = {}
+    by_task: dict = {}
+    for r in counted:
+        by_task.setdefault(r["task_id"], []).append(r)
+    for tid, atts in by_task.items():
+        ordered = sorted(atts, key=lambda r: (r["n"], r["aid"]))
+        first_aid_by_task[tid] = ordered[0]["aid"]
+
+    groups: dict = {}
+    for r in counted:
+        lang = r["lang"]
+        if not lang:
+            lang = _project.lang_of(loads(r["files"], []))
+        values = {
+            "model": r["model"],
+            "kind": r["kind"],
+            "lang": lang,
+            "project": r["project_name"],
+        }
+        key = tuple(values[d] for d in dims)
+        g = groups.setdefault(key, {
+            "attempts": 0, "accepted": 0, "first_try": 0,
+            "rejected_gates": 0, "rejected_review": 0, "errors": 0,
+            "_secs": 0.0, "_tokens": 0,
+        })
+        g["attempts"] += 1
+        outcome = r["outcome"]
+        if outcome == "accepted":
+            g["accepted"] += 1
+            if r["aid"] == first_aid_by_task.get(r["task_id"]):
+                g["first_try"] += 1
+        elif outcome == "rejected":
+            sig = r["signature"] or ""
+            if isinstance(sig, str) and sig.startswith("review"):
+                g["rejected_review"] += 1
+            else:
+                g["rejected_gates"] += 1
+        elif outcome == "executor_error":
+            g["errors"] += 1
+        g["_secs"] += r["secs"] or 0
+        g["_tokens"] += r["tokens"] or 0
+
+    result = []
+    for key, g in groups.items():
+        n = g["attempts"]
+        row = {}
+        for i, d in enumerate(dims):
+            row[d] = key[i]
+        row["attempts"] = n
+        row["accepted"] = g["accepted"]
+        row["first_try"] = g["first_try"]
+        row["rejected_gates"] = g["rejected_gates"]
+        row["rejected_review"] = g["rejected_review"]
+        row["errors"] = g["errors"]
+        row["avg_min"] = round((g["_secs"] / n) / 60, 1) if n else 0.0
+        row["avg_tokens"] = (g["_tokens"] / n) if n else 0.0
+        result.append(row)
+
+    result.sort(key=lambda r: (-r["attempts"], tuple(r[d] for d in dims)))
+    return result
+
+
 def loads(text: str, default=None):
     try:
         return json.loads(text)
