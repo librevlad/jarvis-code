@@ -272,7 +272,7 @@ def ps_parse_errors(path) -> str:
 
 
 def test_a_colleague_gets_his_own_jarvis_code_and_network_tasks_never_see_it(net, monkeypatch):
-    """Owner, 1.12.2026: «У Миши должен появиться собственный полноценный JARVIS Code, а не только воркер моей
+    """Owner, 1.12.2026: «У [коллеги] должен появиться собственный полноценный JARVIS Code, а не только воркер моей
     сети… Наши личные данные, проекты и ключи раздельны»: the window's config has his own agent and MCP server `jc`;
     the executors of the network's tasks run with the master's config as it came; his own work comes first."""
     con, tmp, wid, whome, _ = net
@@ -310,12 +310,12 @@ def test_the_one_line_invitation_fits_a_chat_message_and_parses(env, monkeypatch
     monkeypatch.setattr(network, "tailnet_address", lambda ip=False: "100.1.2.3" if ip else "laptop.tail1.ts.net")
     network.save_config({"port": 18400, "workers": {}})
     share = "https://login.tailscale.com/admin/invite/abc"
-    path = network.invite("Миша", owner="colleague", projects=["demo"], out_dir=str(tmp_path), share=share)
+    path = network.invite("ПК коллеги", owner="colleague", projects=["demo"], out_dir=str(tmp_path), share=share)
     line = Path(path[:-4] + ".txt").read_text(encoding="utf-8").strip()
     assert "\n" not in line and line.isascii() and len(line) < 4000 and "-Verb RunAs" in line
     script = base64.b64decode(line.split("FromBase64String('")[1].split("'")[0]).decode("utf-8")
     inv = json.loads(base64.b64decode(script.split("$env:JARVIS_INVITE = '")[1].split("'")[0]))
-    assert inv["master"] == "http://100.1.2.3:18400" and inv["share"] == share and inv["name"] == "Миша"
+    assert inv["master"] == "http://100.1.2.3:18400" and inv["share"] == share and inv["name"] == "ПК коллеги"
     assert "/v1/setup" in script and "Invoke-Expression" in script and "AuthURL" in script
     boot = tmp_path / "boot.ps1"
     boot.write_text(script, encoding="utf-8-sig")

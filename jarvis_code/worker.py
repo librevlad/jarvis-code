@@ -10,7 +10,7 @@ Windows scheduler at logon and every 10 minutes (one instance at a time). Each r
    master (runner.execute) at below-normal priority with this computer's own quota, send the patch back.
 The master judges the result; nothing here decides "done". A model that answers "quota" rests 30 minutes here.
 
-The same kit is also this computer's own JARVIS Code (owner, 1.12.2026: «У Миши должен появиться собственный
+The same kit is also this computer's own JARVIS Code (owner, 1.12.2026: «У [коллеги] должен появиться собственный
 полноценный JARVIS Code, а не только воркер моей сети»): the `jarvis-code` command and the window run it with this
 folder as JC_HOME — its own projects, journal, memory and OpenCode login, which never go to any master.
 """

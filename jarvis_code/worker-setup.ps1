@@ -1,8 +1,8 @@
 # JARVIS Code on this computer: its own JARVIS Code and a worker of the owner's JARVIS Network (network.py, worker.py).
 # Not run by hand: `jarvis-code network invite <name>` puts this script and the invitation into one .cmd file, and
 # into one PowerShell line (network.oneliner -> worker-bootstrap.ps1 -> the master's fresh copy of this script).
-# Owner, 1.12.2026: «У Миши должен появиться собственный полноценный JARVIS Code, а не только воркер моей сети…
-# От Миши требуется только запустить команду, пройти необходимые авторизации и подтвердить участие в сети.»
+# Owner, 1.12.2026: «У [коллеги] должен появиться собственный полноценный JARVIS Code, а не только воркер моей сети…
+# От [коллеги] требуется только запустить команду, пройти необходимые авторизации и подтвердить участие в сети.»
 # Windows PowerShell 5.1 compatible, runs elevated. Idempotent: running it again repairs and updates the install.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
