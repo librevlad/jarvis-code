@@ -126,10 +126,27 @@ def init_existing(con, name: str, path: str, test: str | None = None, shared: bo
     return register(con, name, path, base)
 
 
+def _store_task_mode(value) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        try:
+            value = str(value)
+        except Exception:
+            return ""
+    value = value.strip()
+    if value == "":
+        return ""
+    if value in ("fast", "deep"):
+        return value
+    return "normal"
+
+
 def add_task(con, project_row, key: str, title: str, goal: str, files=(), accept=(), depends=(),
              budget: int | None = None, allow_deps: bool = False, per_model: int | None = None,
              limits: dict | None = None, critical: bool = False, parent: str = "", models=None,
-              kind: str = "feature", allow_green: bool = False, parent_goal: str = "") -> int:
+              kind: str = "feature", allow_green: bool = False, parent_goal: str = "",
+             mode=None) -> int:
     if not KEY_RE.match(key):
         raise ValueError(f"ключ задачи «{key}»: латиница, цифры, - _ .")
     known = {r["key"] for r in db.tasks(con, project_row["id"])}
@@ -143,15 +160,25 @@ def add_task(con, project_row, key: str, title: str, goal: str, files=(), accept
     limits = {k: int(v) for k, v in (limits or {}).items() if k in ("files", "lines") and int(v) > 0}
     stamp = conf.now()
     models = conf.resolve_models(models or [])
+    stored_mode = _store_task_mode(mode)
+    # Compute missing budgets from the selected (normalized) mode of the project/task.
+    if budget is None or per_model is None:
+        cfg = conf.load_project_config(project_row["path"], project_row["name"])
+        chosen_mode = stored_mode if stored_mode != "" else conf.normalize_mode(cfg.get("mode"))
+        applied = conf.apply_mode(cfg, chosen_mode)
+        if budget is None:
+            budget = applied.get("budget", conf.DEFAULT_BUDGET)
+        if per_model is None:
+            per_model = applied.get("per_model", conf.DEFAULT_PER_MODEL)
     cur = con.execute(
         "insert into task(project_id, key, title, goal, accept, files, depends, allow_deps, budget, per_model, limits, "
-        "critical, parent, parent_goal, models, kind, lang, allow_green, state, created, updated) "
-        "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "critical, parent, parent_goal, models, kind, lang, allow_green, state, created, updated, mode) "
+        "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (project_row["id"], key, title, goal, json.dumps(list(accept)), json.dumps(list(files)),
-         json.dumps(list(depends)), int(bool(allow_deps)), int(budget or conf.DEFAULT_BUDGET),
-         int(per_model or conf.DEFAULT_PER_MODEL), json.dumps(limits), int(bool(critical)), parent,
+         json.dumps(list(depends)), int(bool(allow_deps)), int(budget),
+         int(per_model), json.dumps(limits), int(bool(critical)), parent,
          str(parent_goal or ""), json.dumps(models), kind, lang_of(files), int(bool(allow_green)), "ready",
-         stamp, stamp))
+         stamp, stamp, stored_mode))
     db.event(con, "task", project_row["id"], cur.lastrowid, key=key, title=title, critical=bool(critical),
              models=models)
     return cur.lastrowid
@@ -183,14 +210,30 @@ def import_plan(con, project_row, plan: dict) -> list:
                     f.write(text)
             if gitops.commit_all(integ, "jc: приёмочные тесты"):
                 db.event(con, "acceptance", project_row["id"], files=sorted(accept_files))
+    plan_mode = plan.get("mode")
+    if isinstance(plan_mode, str):
+        plan_mode = plan_mode.strip()
+    plan_mode_nonempty = plan_mode not in (None, "")
     ids = []
     for t in order:
+        if "mode" in (t or {}):
+            task_mode = t.get("mode")
+            if isinstance(task_mode, str):
+                task_mode = task_mode.strip()
+        else:
+            task_mode = None
+        if task_mode is None:
+            mode_to_pass = plan_mode if plan_mode_nonempty else None
+        elif task_mode == "":
+            mode_to_pass = plan_mode if plan_mode_nonempty else None
+        else:
+            mode_to_pass = task_mode
         ids.append(add_task(con, project_row, t["key"], t.get("title") or t["key"], t.get("goal") or "",
                             t.get("files") or [], t.get("accept") or [], t.get("depends") or [],
                             t.get("budget"), bool(t.get("allow_deps")), t.get("per_model"),
                             t.get("limits"), bool(t.get("critical")), t.get("parent") or "",
                             t.get("models"), t.get("kind") or "feature", bool(t.get("allow_green")),
-                            str(t.get("parent_goal") or "")))
+                            str(t.get("parent_goal") or ""), mode=mode_to_pass))
     return ids
 
 
