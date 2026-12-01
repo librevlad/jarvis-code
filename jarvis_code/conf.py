@@ -1,6 +1,7 @@
 """Where things live and the defaults of a new project."""
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 import os
@@ -79,6 +80,29 @@ DEFAULT_PER_MODEL = 2                                  # attempts one model may 
 DEFAULT_TIMEOUTS = {"executor": 1200, "test": 900, "build": 600, "review": 600}
 MERGE_MODES = ("owner", "auto")      # owner, 30.11.2026: "по умолчанию по моему слову но и режим сама"
 
+# Modes of a project/task: a single overlay applied on top of the project config. NORMAL is empty.
+DEFAULT_MODE = "normal"
+MODES = {
+    "normal": {},
+    "fast": {
+        "planners": ["swarm/smart", "opencode/big-pickle"],
+        "plan_critic": "off",
+        "plan_max_fixes": 2,
+        "review": "off",
+        "budget": 2,
+        "per_model": 1,
+        "timeouts": {"executor": 900, "plan": 300, "plan_total": 600},
+    },
+    "deep": {
+        "plan_critic": "required",
+        "review": "required",
+        "review_quorum": 2,
+        "budget": 6,
+        "per_model": 3,
+        "timeouts": {"executor": 2400},
+    },
+}
+
 
 def now() -> str:
     return dt.datetime.now().astimezone().isoformat(timespec="seconds")
@@ -107,7 +131,7 @@ def default_project_config() -> dict:
     return {"test": test, "build": [], "protected": list(DEFAULT_PROTECTED), "limits": dict(DEFAULT_LIMITS),
             "append_only": list(DEFAULT_APPEND_ONLY), "models": list(DEFAULT_MODELS),
             "timeouts": dict(DEFAULT_TIMEOUTS), "merge": "owner", "guard_owner_checkout": True,
-            "review": "best_effort", "reviewers": list(DEFAULT_REVIEWERS)}
+            "review": "best_effort", "reviewers": list(DEFAULT_REVIEWERS), "mode": DEFAULT_MODE}
 
 
 def profile_config_path(name: str) -> str:
@@ -136,4 +160,65 @@ def load_project_config(path: str, name: str | None = None) -> dict:
         cfg["merge"] = "owner"
     if cfg.get("review") not in REVIEW_MODES:
         cfg["review"] = "best_effort"
+    cfg["mode"] = normalize_mode(cfg.get("mode"))
     return cfg
+
+
+def normalize_mode(value) -> str:
+    """Normalize a mode name. Empty, None and unknown values become DEFAULT_MODE ('normal').
+
+    Consumers (mode_planning, mode_review_quorum) read these setting names from the resulting config:
+    planners, plan_critic, plan_max_fixes, review, budget, per_model, timeouts (executor, plan, plan_total),
+    review_quorum.
+    """
+    if value is None:
+        return DEFAULT_MODE
+    if not isinstance(value, str):
+        try:
+            value = str(value)
+        except Exception:
+            return DEFAULT_MODE
+    value = value.strip()
+    if value == "":
+        return DEFAULT_MODE
+    if value in MODES:
+        return value
+    return DEFAULT_MODE
+
+
+def apply_mode(cfg: dict, mode) -> dict:
+    """Return an independent deep copy of cfg with the mode overlay applied.
+
+    NORMAL is an empty overlay and preserves the existing settings. Timeouts are merged (mode values override
+    matching keys, other timeout keys are kept). The normalized mode is stored under cfg['mode']. cfg, MODES and
+    the module defaults are not modified.
+
+    Setting names produced by the modes: planners, plan_critic, plan_max_fixes, review, budget, per_model,
+    timeouts (executor, plan, plan_total), review_quorum.
+    """
+    normalized = normalize_mode(mode)
+    out = copy.deepcopy(cfg if isinstance(cfg, dict) else {})
+    out["mode"] = normalized
+    overlay = MODES.get(normalized, {})
+    for key, value in (overlay or {}).items():
+        if key == "timeouts":
+            base_timeouts = out.get("timeouts")
+            if not isinstance(base_timeouts, dict):
+                base_timeouts = {}
+            merged = copy.deepcopy(base_timeouts)
+            if isinstance(value, dict):
+                merged.update(copy.deepcopy(value))
+            out["timeouts"] = merged
+        elif isinstance(value, (list, tuple)):
+            out[key] = [copy.deepcopy(v) for v in value]
+        elif isinstance(value, dict):
+            base = out.get(key)
+            if isinstance(base, dict):
+                merged = copy.deepcopy(base)
+                merged.update(copy.deepcopy(value))
+                out[key] = merged
+            else:
+                out[key] = copy.deepcopy(value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
