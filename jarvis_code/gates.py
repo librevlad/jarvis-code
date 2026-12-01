@@ -9,7 +9,6 @@ import ast
 import fnmatch
 import os
 import re
-import sys
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -405,11 +404,12 @@ def g2(task: dict, cfg: dict, wt: str, env: dict | None = None, pending: list | 
     rc, out = procs.run(cmd, cwd=wt, timeout=int((cfg.get("timeouts") or {}).get("test", 900)), env=env, shell=True)
     if rc != 0:
         problems.append("тесты не прошли" if rc is not None else "тесты не уложились во время")
-    # Приёмочные файлы проверяются отдельно: отдельный прогон pytest на каждый файл,
-    # без --ignore и прочих фильтров общей команды.
-    if "pytest" in cmd:
+    # Приёмочные файлы проверяются отдельно только для явно заданного Python: отдельный
+    # прогон pytest на каждый файл, без --ignore и прочих фильтров общей команды.
+    # Голую команду pytest не подменяем другим интерпретатором.
+    py = python_of(cfg) if "pytest" in cmd else ""
+    if py:
         timeout = int((cfg.get("timeouts") or {}).get("test", 900))
-        py = python_of(cfg) or sys.executable
         if isinstance(py, str) and len(py) >= 2 and py[0] == py[-1] and py[0] in "\"'":
             py = py[1:-1]
         for f in task.get("accept") or []:
