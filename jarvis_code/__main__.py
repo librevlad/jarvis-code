@@ -62,6 +62,16 @@ def _list(value: str | None) -> list:
     return [x.strip() for x in (value or "").split(",") if x.strip()]
 
 
+def _stamp(text):
+    """One shared stamping rule for CLI and orchestrator events."""
+    return orchestrator.stamp_line(text)
+
+
+def _log(text: object) -> None:
+    """The callback given to orchestrator.run: write one stamped line; nested calls keep the same callback."""
+    print(_stamp(text), flush=True)
+
+
 def _print_status(con, name: str | None) -> None:
     rows = [db.project(con, name)] if name else con.execute("select * from project order by id").fetchall()
     if not rows or rows[0] is None:
@@ -218,7 +228,7 @@ def main(argv=None) -> int:
                     with open(a.request_file, encoding="utf-8-sig") as f:
                         request = f.read()
                 draft = planner.make(con, p, request, conf.load_project_config(p["path"], p["name"]),
-                                     brain=_list(a.brain), log=lambda s: print(f"[{conf.now()[11:19]}] {s}", flush=True))
+                                     brain=_list(a.brain), log=_log)
                 print(planner.summary_md(draft))
                 print(f"\nчерновик {draft['id']}; утвердить: jarvis-code approve {a.name} [--run]")
             else:
@@ -231,15 +241,15 @@ def main(argv=None) -> int:
             print(f"план {draft['id']} утверждён: задач {len(draft['plan']['tasks'])}")
             if a.run:
                 summary = orchestrator.run(con, a.name)
-                print("итог: " + ", ".join(f"{k}: {len(v)}" for k, v in summary["by_state"].items()))
+                print(_stamp("итог: " + ", ".join(f"{k}: {len(v)}" for k, v in summary["by_state"].items())))
         elif a.cmd == "do":
             p = db.project(con, a.name)
             if not p:
                 raise ValueError(f"нет проекта {a.name}")
             if a.log:
                 os.makedirs(os.path.dirname(os.path.abspath(a.log)), exist_ok=True)
-                sys.stdout = sys.stderr = open(a.log, "a", encoding="utf-8")
-                print(f"== {conf.now()} do: {a.request}")
+                sys.stdout = sys.stderr = open(a.log, "a", encoding="utf-8", buffering=1)
+                print(_stamp(f"== {conf.now()} do: {a.request}"))
             draft = planner.make(con, p, a.request, conf.load_project_config(p["path"], p["name"]),
                                  brain=_list(a.brain))
             print(planner.summary_md(draft))
@@ -247,8 +257,8 @@ def main(argv=None) -> int:
                 print(f"\nчерновик {draft['id']}; утвердить и сделать: jarvis-code approve {a.name} --run")
             else:
                 planner.approve(con, p, draft["id"])
-                summary = orchestrator.run(con, a.name)
-                print("итог: " + ", ".join(f"{k}: {len(v)}" for k, v in summary["by_state"].items()))
+                summary = orchestrator.run(con, a.name, log=_log)
+                print(_stamp("итог: " + ", ".join(f"{k}: {len(v)}" for k, v in summary["by_state"].items())))
         elif a.cmd == "brain":
             p = db.project(con, a.name)
             if not p:
@@ -269,11 +279,10 @@ def main(argv=None) -> int:
         elif a.cmd == "run":
             if a.log:
                 os.makedirs(os.path.dirname(os.path.abspath(a.log)), exist_ok=True)
-                sys.stdout = sys.stderr = open(a.log, "a", encoding="utf-8")
-                print(f"== {conf.now()}")
-            summary = orchestrator.run(con, a.name, only=a.task, max_tasks=a.max, worker=a.worker,
-                                       log=lambda s: print(f"[{conf.now()[11:19]}] {s}", flush=True))
-            print("итог: " + ", ".join(f"{k}: {len(v)}" for k, v in summary["by_state"].items()))
+                sys.stdout = sys.stderr = open(a.log, "a", encoding="utf-8", buffering=1)
+                print(_stamp(f"== {conf.now()}"))
+            summary = orchestrator.run(con, a.name, only=a.task, max_tasks=a.max, worker=a.worker, log=_log)
+            print(_stamp("итог: " + ", ".join(f"{k}: {len(v)}" for k, v in summary["by_state"].items())))
         elif a.cmd == "network":
             from . import network
             if a.action == "serve":

@@ -1,5 +1,6 @@
 """JARVIS Code without OpenCode: a fake executor writes files, the real git, gates and SQLite do the rest."""
 import os
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -7,7 +8,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from jarvis_code import conf, db, gates, gitops, orchestrator, planner, project, review  # noqa: E402
+from jarvis_code import __main__ as cli, conf, db, gates, gitops, orchestrator, planner, project, review  # noqa: E402
 
 ACCEPT_VERDICT = "ВЕРДИКТ: принять\nИСПРАВИТЬ:\nнет\nРИСКИ:\nнет\n"
 
@@ -886,3 +887,134 @@ def test_import_plan_passes_kind(env):
                                                   {"key": "b", "goal": "g", "files": []}]})
     assert (db.task_row(con, ids[0])["kind"], db.task_row(con, ids[0])["lang"]) == ("docs", "text")
     assert (db.task_row(con, ids[1])["kind"], db.task_row(con, ids[1])["lang"]) == ("feature", "")
+
+
+def test_run_keeps_the_users_callback_and_stamps_finish(env):
+    con, tmp = env
+    make(con, tmp, [dict(ADD, budget=1)])
+    seen = []
+    summary = orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_ADD}), log=seen.append)
+    assert summary["all_accepted"] and seen
+    assert any("add: принято" in line for line in seen)
+    assert all(re.match(r"^\[\d{2}:\d{2}:\d{2}\] ", line) for line in seen)
+    assert all(len(re.findall(r"\[\d{2}:\d{2}:\d{2}\] ", line)) == 1 for line in seen)
+
+
+def test_run_stamps_the_error_line_before_handing_over(env):
+    con, tmp = env
+    make(con, tmp, [dict(ADD, budget=1)])
+    seen = []
+    orchestrator.run(con, "demo", executor=Fake({"error": "мозг не ответил"}), log=seen.append)
+    assert states(con)["add"] == "needs_owner"
+    lines = [line for line in seen if "add:" in line]
+    assert any("не отработал" in line and "мозг не ответил" in line for line in lines)
+    assert all(re.match(r"^\[\d{2}:\d{2}:\d{2}\] ", line) for line in seen)
+
+
+def _cli_with_log(argv):
+    stdout, stderr = sys.stdout, sys.stderr
+    stream = None
+    try:
+        rc = cli.main(argv)
+        stream = sys.stdout
+    finally:
+        if sys.stdout is not stdout:
+            stream = sys.stdout
+        sys.stdout, sys.stderr = stdout, stderr
+        if stream is not None and stream is not stdout:
+            stream.close()
+    return rc
+
+
+@pytest.mark.parametrize("plan, word", [({"calc.py": GOOD_ADD}, "принято"), ({"error": "сбой исполнителя"}, "не отработал")])
+def test_cli_log_shows_finish_and_error_with_time(env, monkeypatch, tmp_path, plan, word):
+    con, tmp = env
+    make(con, tmp, [dict(ADD, budget=1)])
+    logfile = tmp_path / "run.log"
+    real_run = orchestrator.run
+
+    def run(*args, **kwargs):
+        return real_run(*args, executor=Fake(plan), **kwargs)
+
+    monkeypatch.setattr(orchestrator, "run", run)
+    assert _cli_with_log(["run", "demo", "--log", str(logfile)]) == 0
+    lines = logfile.read_text(encoding="utf-8").splitlines()
+    events = [line for line in lines if "add:" in line or "итог:" in line]
+    assert events and any(word in line for line in events)
+    assert any("итог:" in line for line in events)             # the run's final line is stamped too
+    assert all(re.match(r"^\[\d{2}:\d{2}:\d{2}\] ", line) for line in events)
+    assert all(len(re.findall(r"\[\d{2}:\d{2}:\d{2}\] ", line)) == 1 for line in events)
+
+
+def test_stamped_log_marks_each_line_once_and_keeps_the_callback():
+    seen = []
+    sentinel = object()
+
+    def callback(text):
+        seen.append(text)
+        return sentinel
+
+    write = orchestrator.stamped_log(orchestrator.stamped_log(callback))
+    write("первая\n[12:34:56] уже с меткой\nтретья\r\n")
+    assert len(seen) == 1                                      # nested wrappers share one callback call
+    lines = seen[0].splitlines()
+    assert len(lines) == 3 and lines[1].startswith("[12:34:56] уже с меткой")
+    assert all(len(re.findall(r"\[\d{2}:\d{2}:\d{2}\] ", line)) == 1 for line in lines)
+    marker = object()
+    assert write(marker) is sentinel                           # the callback's return value survives
+    assert seen[1] is marker                                   # non-str messages reach it unchanged
+
+
+def test_run_passes_one_stamped_callback_to_recover_and_split(env, monkeypatch):
+    con, tmp = env
+    make(con, tmp, [dict(ADD, budget=1)])
+    seen = []
+
+    def recover(c, p, e=None, log=print):
+        log("восстановление: тест\nвторая строка")
+        return []
+
+    def split(c, p, task, cfg, asker=None, red_check=None, log=print):
+        log(f"{task['key']}: разбита на add-1, add-2 (m1)")
+        return []
+
+    monkeypatch.setattr(orchestrator, "recover", recover)
+    monkeypatch.setattr(planner, "split", split)
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": BAD_ADD}), log=seen.append)
+    lines = [line for line in "\n".join(seen).splitlines() if "восстановление" in line or "разбита" in line
+             or "вторая строка" in line]
+    assert len(lines) == 3
+    assert all(len(re.findall(r"\[\d{2}:\d{2}:\d{2}\] ", line)) == 1 for line in lines)
+
+
+def test_do_log_appends_to_existing_file_with_live_lines(env, monkeypatch, tmp_path):
+    con, tmp = env
+    make(con, tmp, [dict(ADD, budget=1)])
+    logfile = tmp_path / "do.log"
+    logfile.write_text("старая строка\n", encoding="utf-8")
+    snapshots = []
+    seen_log = []
+    real_run = orchestrator.run
+    real_log = cli._log
+
+    def executor(*args, **kwargs):
+        snapshots.append(sys.stdout.line_buffering)
+        return Fake({"calc.py": GOOD_ADD})(*args, **kwargs)
+
+    def spy_log(text):
+        seen_log.append(text)
+        return real_log(text)
+
+    monkeypatch.setattr(cli, "_log", spy_log)
+    monkeypatch.setattr(orchestrator, "run", lambda *a, **k: real_run(*a, executor=executor, **k))
+    monkeypatch.setattr(gates, "g1", lambda *a, **k: ([], ""))
+    monkeypatch.setattr(gates, "g2", lambda *a, **k: ([], "ok"))
+    monkeypatch.setattr(planner, "make", lambda *a, **k: {"id": "draft"})
+    monkeypatch.setattr(planner, "summary_md", lambda *a: "draft ready")
+    monkeypatch.setattr(planner, "approve", lambda *a, **k: {})
+    assert _cli_with_log(["do", "demo", "сложение", "--yes", "--log", str(logfile)]) == 0
+    text = logfile.read_text(encoding="utf-8")
+    assert text.startswith("старая строка\n") and snapshots and snapshots[0]
+    assert any("add:" in line for line in seen_log)            # do really passed its callback into run
+    events = [line for line in text.splitlines()[1:] if "add:" in line or "итог:" in line]
+    assert events and all(len(re.findall(r"\[\d{2}:\d{2}:\d{2}\] ", line)) == 1 for line in events)
