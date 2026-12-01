@@ -26,6 +26,40 @@ AGENTS_MD = """\
 GITIGNORE = "__pycache__/\n*.pyc\n.pytest_cache/\n.jc/\n.venv/\n"
 KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}$")
 
+# Language inferred from file extensions. Unknown extension → the extension without the dot; no extension → ''.
+_LANG_MAP = {
+    "py": "python", "ps1": "powershell", "psm1": "powershell",
+    "ts": "typescript", "tsx": "typescript",
+    "js": "javascript", "mjs": "javascript",
+    "vue": "vue", "kt": "kotlin", "kts": "kotlin",
+    "sh": "shell", "md": "text", "txt": "text",
+    "json": "config", "toml": "config", "yaml": "config", "yml": "config", "ini": "config",
+    "rs": "rs",
+}
+
+
+def lang_of(files) -> str:
+    """Infer the dominant language of a task from its file list. Pure: does not touch the filesystem or mutate input."""
+    files = list(files or [])
+    counts: dict = {}
+    first: dict = {}
+    for i, f in enumerate(files):
+        name = str(f)
+        ext = os.path.splitext(name)[1]
+        if ext == "":
+            lang = ""
+        else:
+            key = ext[1:].lower()          # normalize case; drop the leading dot
+            lang = _LANG_MAP.get(key, key)
+        if lang not in counts:
+            first[lang] = i
+        counts[lang] = counts.get(lang, 0) + 1
+    if not counts:
+        return ""
+    best_count = max(counts.values())
+    candidates = [lang for lang, c in counts.items() if c == best_count]
+    return min(candidates, key=lambda lang: first[lang])
+
 
 def wt_root(name: str) -> str:
     return os.path.join(conf.WT_DIR, name)
@@ -94,7 +128,8 @@ def init_existing(con, name: str, path: str, test: str | None = None, shared: bo
 
 def add_task(con, project_row, key: str, title: str, goal: str, files=(), accept=(), depends=(),
              budget: int | None = None, allow_deps: bool = False, per_model: int | None = None,
-             limits: dict | None = None, critical: bool = False, parent: str = "", models=None) -> int:
+             limits: dict | None = None, critical: bool = False, parent: str = "", models=None,
+              kind: str = "feature") -> int:
     if not KEY_RE.match(key):
         raise ValueError(f"ключ задачи «{key}»: латиница, цифры, - _ .")
     known = {r["key"] for r in db.tasks(con, project_row["id"])}
@@ -110,11 +145,11 @@ def add_task(con, project_row, key: str, title: str, goal: str, files=(), accept
     models = conf.resolve_models(models or [])
     cur = con.execute(
         "insert into task(project_id, key, title, goal, accept, files, depends, allow_deps, budget, per_model, limits, "
-        "critical, parent, models, state, created, updated) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "critical, parent, models, kind, lang, state, created, updated) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (project_row["id"], key, title, goal, json.dumps(list(accept)), json.dumps(list(files)),
          json.dumps(list(depends)), int(bool(allow_deps)), int(budget or conf.DEFAULT_BUDGET),
          int(per_model or conf.DEFAULT_PER_MODEL), json.dumps(limits), int(bool(critical)), parent,
-         json.dumps(models), "ready", stamp, stamp))
+         json.dumps(models), kind, lang_of(files), "ready", stamp, stamp))
     db.event(con, "task", project_row["id"], cur.lastrowid, key=key, title=title, critical=bool(critical),
              models=models)
     return cur.lastrowid
@@ -151,7 +186,8 @@ def import_plan(con, project_row, plan: dict) -> list:
         ids.append(add_task(con, project_row, t["key"], t.get("title") or t["key"], t.get("goal") or "",
                             t.get("files") or [], t.get("accept") or [], t.get("depends") or [],
                             t.get("budget"), bool(t.get("allow_deps")), t.get("per_model"),
-                            t.get("limits"), bool(t.get("critical")), t.get("parent") or "", t.get("models")))
+                            t.get("limits"), bool(t.get("critical")), t.get("parent") or "", t.get("models"),
+                            t.get("kind") or "feature"))
     return ids
 
 

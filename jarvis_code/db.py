@@ -103,6 +103,8 @@ MIGRATIONS = [
     ("task", "claim_pid", "integer not null default 0"),      # the run (process) that holds the task now
     ("attempt", "pid", "integer not null default 0"),         # the run that made the attempt: recovery spares live ones
     ("attempt", "worker", "text not null default ''"),        # the worker device that executed it ('' — this one)
+    ("task", "kind", "TEXT NOT NULL DEFAULT 'feature'"),      # task type: feature, fix, refactor, test, docs, chore
+    ("task", "lang", "TEXT NOT NULL DEFAULT ''"),             # dominant language inferred from files
 ]
 
 

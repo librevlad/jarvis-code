@@ -827,3 +827,62 @@ def test_crlf_rewrite_of_a_whole_file_is_not_a_big_change(env):
     assert b"\r\n" not in Path(integ, "calc.py").read_bytes()
     rows = con.execute("select data from event where kind='eol'").fetchall()
     assert rows and "calc.py" in rows[-1]["data"]
+
+
+def test_lang_of_mixed_lists_and_purity():
+    assert project.lang_of([]) == ""
+    assert project.lang_of(["README"]) == ""
+    assert project.lang_of(["src/*"]) == ""
+    assert project.lang_of(["a.py", "b.ts", "c.tsx"]) == "typescript"
+    assert project.lang_of(["a.ts", "b.py"]) == "typescript"
+    assert project.lang_of(["a.py", "b.ts"]) == "python"
+    assert project.lang_of(["a.ps1", "b.py", "c.psm1"]) == "powershell"
+    assert project.lang_of(["a.yml", "b.py", "c.toml"]) == "config"
+    assert project.lang_of(["a.md", "b.txt", "c.py"]) == "text"
+    assert project.lang_of(["a.rs", "b.go"]) == "rs"
+    assert project.lang_of(["src/file.PY"]) == "python"
+    assert project.lang_of(["src/**/*." + "py".upper()]) == "python"
+    assert project.lang_of(["x.unknown"]) == "unknown"
+    files = ["a.py", "b.ts"]
+    before = list(files)
+    assert project.lang_of(files) == "python"
+    assert files == before
+
+
+def test_task_kind_lang_migration(tmp_path):
+    path = str(tmp_path / "old.db")
+    old = sqlite3.connect(path)
+    old.executescript(db.SCHEMA)
+    old.execute("insert into project(id,name,path,created) values (1,'p',?,'stamp')", (str(tmp_path),))
+    old.execute("insert into task(project_id,key,title,goal,files,state,created,updated) values (1,'old','old','old','[\"old.py\"]','ready','stamp','stamp')")
+    old.commit()
+    old.close()
+    con = db.connect(path)
+    try:
+        columns = {r["name"] for r in con.execute("pragma table_info(task)")}
+        assert {"kind", "lang"} <= columns
+        legacy = db.tasks(con, 1)[0]
+        assert legacy["kind"] == "feature"
+        assert legacy["lang"] == ""
+    finally:
+        con.close()
+
+
+def test_task_metadata_saved(env):
+    con, tmp = env
+    p = project.create(con, "demo", "x", str(tmp / "demo"))
+    row = db.project(con, "demo")
+    tid = project.add_task(con, row, "k", "title", "goal", files=["a.ts", "b.py"], kind="fix")
+    r = db.task_row(con, tid)
+    assert r["kind"] == "fix"
+    assert r["lang"] == "typescript"
+
+
+def test_import_plan_passes_kind(env):
+    con, tmp = env
+    p = project.create(con, "demo", "x", str(tmp / "demo"))
+    row = db.project(con, "demo")
+    ids = project.import_plan(con, row, {"tasks": [{"key": "a", "goal": "g", "files": ["guide.md"], "kind": "docs"},
+                                                  {"key": "b", "goal": "g", "files": []}]})
+    assert (db.task_row(con, ids[0])["kind"], db.task_row(con, ids[0])["lang"]) == ("docs", "text")
+    assert (db.task_row(con, ids[1])["kind"], db.task_row(con, ids[1])["lang"]) == ("feature", "")
