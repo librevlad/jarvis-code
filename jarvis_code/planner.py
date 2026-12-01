@@ -158,6 +158,7 @@ def validate(plan: dict, wt: str, cfg: dict, taken: set, red_check=None) -> list
     files_map = plan.get("acceptance_files") or {}
     if not isinstance(files_map, dict):
         return ["acceptance_files — не словарь путь → текст"]
+    known_tests = {gates.norm(str(p)) for p in files_map}
     keys = [t.get("key") for t in tasks if isinstance(t, dict)]
     if len(keys) != len(tasks):
         return ["задачи плана должны быть объектами"]
@@ -197,12 +198,16 @@ def validate(plan: dict, wt: str, cfg: dict, taken: set, red_check=None) -> list
         for a in accept:
             if not str(a).startswith("tests/acceptance/"):
                 problems.append(f"{k}: приёмочный тест вне tests/acceptance/: {a}")
-            elif a not in files_map:
+            elif gates.norm(str(a)) not in known_tests:
                 problems.append(f"{k}: текста теста {a} нет в acceptance_files")
         for lim, top in MAX_LIMIT.items():
             v = (t.get("limits") or {}).get(lim)
             if v is not None and (not isinstance(v, int) or v <= 0 or v > top):
                 problems.append(f"{k}: предел {lim}={v} вне 1…{top}")
+    used_tests = {gates.norm(str(a)) for t in tasks for a in (t.get("accept") or [])}
+    for path in files_map:
+        if gates.norm(str(path)) not in used_tests:
+            problems.append(f"лишний приёмочный файл {path}: он не указан в accept ни одной задачи")
     for path, text in files_map.items():
         if not str(path).startswith("tests/acceptance/") or ".." in str(path):
             problems.append(f"приёмочный тест вне tests/acceptance/: {path}")
