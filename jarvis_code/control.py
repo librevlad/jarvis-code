@@ -33,7 +33,7 @@ import re
 import time
 import urllib.request
 
-from . import conf, context, db, gitops, navigator, orchestrator, planner, project, review
+from . import conf, context, db, gitops, navigator, orchestrator, orders, planner, project, review
 
 DEFAULT_LEADERS = ["codex", "opencode/big-pickle", "swarm/smart", "opencode/deepseek-v4.1-flash-free"]
 LIMITS = {"consult_rounds": 3, "reviews": 6, "retries_per_task": 1, "followups": 3, "plan_failures": 2,
@@ -340,6 +340,25 @@ def _kaizen(st: dict, cfg: dict, lesson: dict) -> str:
     return path
 
 
+def _orders(what: str, st: dict, action):
+    """The board of orders (orders.py) must never stop the loop: a failure is an error in the state, not a crash."""
+    try:
+        return action()
+    except Exception as ex:                                 # noqa: BLE001
+        note(st, "errors", f"поручения с доски ({what}): {type(ex).__name__}: {str(ex)[:200]}")
+        return None
+
+
+def intake_orders(name: str, st: dict) -> None:
+    """New cards on the board of orders become goals of the projects the autopilot drives (orders.py)."""
+    from . import autopilot
+    projects = list((autopilot.config().get("projects") or {}).keys()) or [name]
+    current = {name: (st.get("goal") or {}).get("id", "")}
+    for line in (_orders("приём", st, lambda: orders.intake(projects, current)) or []) + \
+            (_orders("итог", st, orders.flush) or []):
+        note(st, "progress", f"поручения: {line}")
+
+
 def step(name: str, st: dict, con, prow, cfg: dict, asker, nav, e, now: float) -> str:
     """One transition. Returns "continue" (take the next step now) or a reason to stop this tick."""
     phase = st["phase"]
@@ -354,6 +373,7 @@ def step(name: str, st: dict, con, prow, cfg: dict, asker, nav, e, now: float) -
         st.update(goal={"id": os.path.basename(req), "text": text, "started": stamp()}, phase="study", plan="",
                   constraints=[], tasks=[], pending=[], counters={}, retried={}, consult=None, next_step="")
         note(st, "progress", f"новая цель {os.path.basename(req)}")
+        _orders("начало", st, lambda: orders.started(name, st["goal"], prow))
         return "continue"
 
     if phase == "study":
@@ -440,6 +460,7 @@ def step(name: str, st: dict, con, prow, cfg: dict, asker, nav, e, now: float) -
 
     if phase == "done":
         g = st["goal"] or {}
+        _orders("итог", st, lambda: orders.finished(name, st, con, prow, cfg))   # an order: the result into its card
         st["goals_done"] = (st["goals_done"] + [{"id": g.get("id"), "finished": stamp(),
                                                  "summary": (st.get("review") or {}).get("summary", "")[:500]}])[-50:]
         note(st, "progress", f"цель {g.get('id')} закрыта")
@@ -537,6 +558,8 @@ def tick(name: str, asker=None, nav=None, now_fn=time.time, con=None) -> str:
                 st["new_models"] = (st["new_models"] + new)[-20:]
                 note(st, "progress", f"появились модели: {', '.join(new)}")
             st["known_models"] = found
+        intake_orders(name, st)                         # orders from the board: before the idle step takes a goal
+        save(name, st, cfg)
         start, why = now_fn(), "continue"
         while why == "continue" and now_fn() - start < LIMITS["tick_seconds"]:
             why = step(name, st, con, prow, cfg, asker, nav, e, now_fn())
