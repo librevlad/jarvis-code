@@ -107,6 +107,7 @@ MIGRATIONS = [
     ("task", "kind", "TEXT NOT NULL DEFAULT 'feature'"),      # task type: feature, fix, refactor, test, docs, chore
     ("task", "lang", "TEXT NOT NULL DEFAULT ''"),             # dominant language inferred from files
     ("task", "allow_green", "integer not null default 0"),    # acceptance tests may pass on current code (refactor/rename)
+    ("task", "prio", "integer not null default 0"),           # taken first, higher first (console: «Пульт», `first`)
 ]
 
 

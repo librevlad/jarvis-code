@@ -137,6 +137,7 @@ def main(argv=None) -> int:
     s = sub.add_parser("run")
     s.add_argument("name"); s.add_argument("--task"); s.add_argument("--max", type=int); s.add_argument("--log")
     s.add_argument("--worker", default="", help="слот JARVIS Network: попытки выполняет это устройство")
+    s.add_argument("--slot", default="", help="ещё один местный поток: свой замок, задачи — атомарным захватом")
     s = sub.add_parser("network", help="JARVIS Network: сервис мастера, приглашения воркеров, кто на связи")
     s.add_argument("action", choices=("serve", "invite", "status", "revoke"))
     s.add_argument("name", nargs="?", help="для invite: имя устройства, например «Домашний ПК»")
@@ -289,7 +290,8 @@ def main(argv=None) -> int:
                 os.makedirs(os.path.dirname(os.path.abspath(a.log)), exist_ok=True)
                 sys.stdout = sys.stderr = open(a.log, "a", encoding="utf-8", buffering=1)
                 print(_stamp(f"== {conf.now()}"))
-            summary = orchestrator.run(con, a.name, only=a.task, max_tasks=a.max, worker=a.worker, log=_log)
+            summary = orchestrator.run(con, a.name, only=a.task, max_tasks=a.max, worker=a.worker, slot=a.slot,
+                                       log=_log)
             print(_stamp("итог: " + ", ".join(f"{k}: {len(v)}" for k, v in summary["by_state"].items())))
         elif a.cmd == "network":
             from . import network

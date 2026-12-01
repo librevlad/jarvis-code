@@ -162,7 +162,7 @@ def next_task(con, prow, only: str | None = None):
     for r in rows:
         if r["claim_pid"] and r["claim_pid"] != os.getpid() and _alive(r["claim_pid"]) and r["state"] not in DONE:
             held_files += db.loads(r["files"], []) or []
-    for r in rows:
+    for r in sorted(rows, key=lambda r: (-(r["prio"] or 0), r["id"])):      # the owner's `first`, then the plan
         if r["state"] not in ("ready", "rework"):
             continue
         if only and r["key"] != only:
@@ -179,6 +179,20 @@ def next_task(con, prow, only: str | None = None):
         if cur.rowcount == 1:
             return db.task_row(con, r["id"])
     return None
+
+
+QUOTA_REST = 3600
+
+
+def quota_resting(con, project_id: int, worker: str = "", now=None) -> set:
+    """Models that answered "limit" (quota) in this project within QUOTA_REST, on this device: no task tries them
+    until the rest is over (1.12.2026: every task tried both exhausted Zen models first — two empty attempts each)."""
+    import datetime as dt
+    now = now or dt.datetime.now().astimezone()
+    since = (now - dt.timedelta(seconds=QUOTA_REST)).isoformat(timespec="seconds")
+    return {r[0] for r in con.execute(
+        "select distinct a.model from attempt a join task t on t.id=a.task_id where t.project_id=? and "
+        "a.outcome='quota' and a.worker=? and a.finished>=?", (project_id, worker or "", since))}
 
 
 def choose_model(models: list, hist: list, per_model: int = conf.DEFAULT_PER_MODEL) -> str | None:
@@ -278,6 +292,9 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
         else:                            # the project's models first, then the device's own free models
             cfg["models"] = ours + [m for m in have if m not in ours] or cfg["models"]
         executor.extra_paths = list(task["files"]) + list(task["accept"])     # its files go with the task
+    resting = quota_resting(con, prow["id"], getattr(executor, "worker", ""))
+    if resting and any(m not in resting for m in cfg["models"]):
+        cfg["models"] = [m for m in cfg["models"] if m not in resting]   # a model at its limit: no task tries it
     hist = [dict(a) for a in db.finished_attempts(con, t["id"])]
     n = len(db.attempts(con, t["id"])) + 1
     model = choose_model(cfg["models"], hist, task["per_model"])
@@ -439,16 +456,18 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
 
 
 def run(con, name: str, executor=None, only: str | None = None, max_tasks: int | None = None, log=print,
-        reviewer=None, planner_asker=None, red_check=None, preparer=None, worker: str = "") -> dict:
+        reviewer=None, planner_asker=None, red_check=None, preparer=None, worker: str = "", slot: str = "") -> dict:
     """Lead the project's tasks. With `worker` this run is a JARVIS Network slot: its attempts are executed by
     that device (network.remote), its own lock lets it work next to the other runs of the project, and it stops
-    when the device goes away."""
-    log = stamped_log(log)                 # one stamp per event line, also in recover/attempt/split/promote
+    when the device goes away. With `slot` it is a local slot (owner, 1.12.2026: «Запусти несколько независимых
+    локальных потоков исполнения»): executors here, its own lock, the same atomic claim and integration lock."""
+    from . import notify
+    log = stamped_log(notify.tee(log, f"{name}{'@' + (worker or slot) if worker or slot else ''}"))
     prow = db.project(con, name)
     if not prow:
         raise ValueError(f"нет проекта {name}")
     cfg = conf.load_project_config(prow["path"], prow["name"])
-    lk = lock(name, worker)
+    lk = lock(name, worker or slot)
     try:
         e = None
         if worker:
@@ -456,6 +475,7 @@ def run(con, name: str, executor=None, only: str | None = None, max_tasks: int |
             executor = executor or network.remote(worker, cfg.get("network_paths"))
         elif executor is None:
             e = runner.env(cfg["models"][0])
+            e["JC_PRIVACY"] = cfg.get("privacy") or "no-train"          # what the batch executor may send to the swarm
             log("сервер OpenCode: " + runner.ensure_service(e))
         recover(con, prow, e, log)
         done = 0

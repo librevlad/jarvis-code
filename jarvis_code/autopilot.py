@@ -412,6 +412,16 @@ def tick(caller=call, is_online=online, router=None, spawner=None) -> list:
         network_tick(projects, spawner, done)
     except Exception as ex:                                 # noqa: BLE001 — the network must not stop the queue
         log(f"JARVIS Network: сбой захода: {type(ex).__name__}: {str(ex)[:300]}")
+    ctl = {}
+    try:
+        from . import console
+        ctl = console.tick(projects, log)                   # ChatGPT and the panel: state out, control in
+    except Exception as ex:                                 # noqa: BLE001 — the console must not stop the queue
+        log(f"пульт: сбой: {type(ex).__name__}: {str(ex)[:300]}")
+    try:
+        local_slots(projects, ctl.get("slots"), spawner, done)
+    except Exception as ex:                                 # noqa: BLE001
+        log(f"местные потоки: сбой: {type(ex).__name__}: {str(ex)[:300]}")
     for name, pc in projects.items():
         controlled = control(name, pc, caller, done)
         pid = busy(name)
@@ -429,7 +439,44 @@ def tick(caller=call, is_online=online, router=None, spawner=None) -> list:
             done.append(f"{name}:planned")
         run_project(name, pc, spawner)
         done.append(f"{name}:run")
+    try:
+        from . import notify
+        notify.flush(force=True)
+    except Exception:                                       # noqa: BLE001 — the owner's Telegram is not the queue
+        pass
     return done
+
+
+def local_slots(projects: dict, slots, spawner, done: list) -> None:
+    """More local runs of a project at once (owner, 1.12.2026: «Начни с трёх, увеличивай по фактической
+    производительности»): the main run is the first, slots local2…localN the rest — N from the console note
+    («Пульт», `slots`) or autopilot.json "local_slots". Each claims tasks atomically and only independent ones;
+    worktrees and the integration lock are the same as for JARVIS Network slots."""
+    for name, pc in projects.items():
+        n = int(slots or pc.get("local_slots") or 1)
+        if n < 2 or not claimable(name) or _paused(name):
+            continue
+        for i in range(2, n + 1):
+            slot = f"local{i}"
+            if busy(f"{name}@{slot}"):
+                continue
+            log_file = os.path.join(conf.PROFILE, "logs", f"{name}@{slot}.log")
+            pid = spawner(["run", name, "--slot", slot, "--log", log_file], live_root(pc))
+            log(f"{name}: местный поток {slot} запущен (процесс {pid})")
+            done.append(f"{name}@{slot}:run")
+            if claimable(name) <= i - 1:
+                break
+
+
+def _paused(name: str) -> bool:
+    if not os.path.exists(conf.DB_PATH):
+        return False
+    con = sqlite3.connect(f"file:{conf.DB_PATH}?mode=ro", uri=True, timeout=30)
+    try:
+        row = con.execute("select paused from project where name=?", (name,)).fetchone()
+        return bool(row and row[0])
+    finally:
+        con.close()
 
 
 def main(argv=None) -> int:

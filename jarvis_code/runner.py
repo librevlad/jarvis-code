@@ -190,6 +190,9 @@ NET_WORDS = ("econnrefused", "econnreset", "connection refused", "connectionrefu
 def execute(wt: str, message: str, model: str, title: str, timeout: int, on_session=None, e: dict | None = None,
             agent: str | None = None) -> dict:
     """One message to a new session in the worktree; waits for the end. Never raises for the executor's own faults."""
+    if model.startswith("batch/"):                         # one request to the swarm instead of an agent session
+        from . import batch
+        return batch.execute(wt, message, model, title, timeout, on_session, e, agent)
     e = dict(e or env(model))
     e["PWD"] = wt
     e["JC_MODEL"] = model
