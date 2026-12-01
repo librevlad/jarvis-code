@@ -17,6 +17,8 @@ ACCEPT = {
     "tests/acceptance/test_mul.py": "from calc import mul\n\n\ndef test_mul():\n    assert mul(2, 3) == 6\n",
 }
 GOOD_ADD = "def add(a, b):\n    return a + b\n"
+
+import copy
 GOOD_MUL = "def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n"
 BAD_ADD = "def add(a, b):\n    return a - b\n"
 
@@ -1083,3 +1085,41 @@ def test_do_log_appends_to_existing_file_with_live_lines(env, monkeypatch, tmp_p
     assert any("add:" in line for line in seen_log)            # do really passed its callback into run
     events = [line for line in text.splitlines()[1:] if "add:" in line or "итог:" in line]
     assert events and all(len(re.findall(r"\[\d{2}:\d{2}:\d{2}\] ", line)) == 1 for line in events)
+
+
+def test_conf_modes_normal_and_independence(tmp_path, monkeypatch):
+    monkeypatch.setattr(conf, "find_pytest_python", lambda: "python")
+    monkeypatch.setattr(conf, "PROFILE", str(tmp_path / "profile"))
+    base = conf.default_project_config()
+    assert base["mode"] == conf.DEFAULT_MODE == "normal"
+    assert set(conf.MODES) == {"fast", "normal", "deep"}
+    before = copy.deepcopy(base)
+    modes_before = copy.deepcopy(conf.MODES)
+    normal = conf.apply_mode(base, "normal")
+    assert normal == base
+    assert normal is not base
+    normal["timeouts"]["nested"] = 1
+    normal["protected"].append("sentinel")
+    normal["models"].append("custom/model")
+    assert base == before
+    assert conf.MODES == modes_before
+    for value in (None, "", "typo"):
+        assert conf.normalize_mode(value) == "normal"
+        assert conf.apply_mode(base, value) == base
+
+
+def test_conf_load_project_config_normalizes_mode(tmp_path, monkeypatch):
+    monkeypatch.setattr(conf, "find_pytest_python", lambda: "python")
+    monkeypatch.setattr(conf, "PROFILE", str(tmp_path / "profile"))
+    base = conf.default_project_config()
+    before = copy.deepcopy(base)
+    config_path = tmp_path / conf.PROJECT_FILE
+    for raw, expected in (("deep", "deep"), ("", "normal"), ("typo", "normal"), (None, "normal")):
+        config_path.write_text(__import__("json").dumps({"mode": raw}), encoding="utf-8")
+        loaded = conf.load_project_config(str(tmp_path))
+        assert loaded["mode"] == expected
+    config_path.write_text(__import__("json").dumps({"mode": "deep", "timeouts": {"test": 71}}), encoding="utf-8")
+    loaded = conf.load_project_config(str(tmp_path))
+    assert loaded["mode"] == "deep"
+    assert loaded["timeouts"]["test"] == 71
+    assert loaded["timeouts"]["executor"] == before["timeouts"]["executor"]
