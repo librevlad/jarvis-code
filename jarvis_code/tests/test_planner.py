@@ -460,3 +460,70 @@ def test_allow_green_migration_old_schema_idempotent(env, tmp_path):
     assert row2["allow_green"] == 0
     assert con2.execute("select count(*) as n from event").fetchone()["n"] == 1
     con2.close()
+
+
+def test_kind_is_checked_by_validate_and_an_absent_one_means_feature(tmp_path):
+    (tmp_path / "calc.py").write_text(ADD, encoding="utf-8")
+    rel = "tests/acceptance/test_kind.py"
+    body = "def test_kind():\n    assert False\n"
+
+    def plan(**fields):
+        return {"tasks": [{"key": "kindly", "goal": "goal", "files": ["calc.py"], "accept": [rel], **fields}],
+                "acceptance_files": {rel: body}}
+
+    calls, red_check = _red_recorder()
+    cfg = {"protected": []}
+    assert planner.validate(plan(), str(tmp_path), cfg, set(), red_check=red_check) == []
+    for good in planner.KINDS:
+        assert planner.validate(plan(kind=good), str(tmp_path), cfg, set(), red_check=red_check) == []
+    for bad in ("invalid-kind", "", None, 12, [], {}, ["fix"]):
+        problems = planner.validate(plan(kind=bad), str(tmp_path), cfg, set(), red_check=red_check)
+        assert problems, bad
+        assert any("kindly" in p and "kind" in p for p in problems), (bad, problems)
+    assert len(calls) == 1 + len(planner.KINDS)          # structural errors stop before the red check
+
+
+def _import_kind(con, p, key, kind):
+    accept = "tests/acceptance/test_" + key + ".py"
+    project.import_plan(con, p, {"acceptance_files": {accept: "def test_plain():\n    assert False\n"},
+                                 "tasks": [{"key": key, "title": key, "goal": "goal", "files": ["calc.py"],
+                                            "accept": [accept], "kind": kind}]})
+    return orchestrator.task_dict(db.tasks(con, p["id"])[0])
+
+
+def test_split_parts_inherit_the_parent_kind_and_keep_their_own(env):
+    con, p = env
+    parent = _import_kind(con, p, "typed", "fix")
+    own = "tests/acceptance/test_typed_part.py"
+    tasks = [{"key": "typed-1", "title": "Part", "goal": "Узкая цель", "files": ["calc.py"], "accept": [own]},
+             {"key": "typed-2", "title": "Finish", "goal": "Завершить часть", "files": ["calc.py"],
+              "accept": parent["accept"], "depends": ["typed-1"], "kind": "docs"}]
+    asker = Asker([plan_text(tasks, {own: "def test_part():\n    assert False\n"})])
+    keys = planner.split(con, p, parent, cfg_of(p), asker=asker, red_check=lambda *a: [], log=lambda *_: None)
+    assert keys == ["typed-1", "typed-2"]
+    assert {r["key"]: r["kind"] for r in db.tasks(con, p["id"])} == {"typed": "fix", "typed-1": "fix",
+                                                                    "typed-2": "docs"}
+
+
+def test_split_of_a_legacy_task_without_kind_gives_its_parts_feature(env):
+    con, p = env
+    parent = _import_kind(con, p, "legacy", "fix")
+    con.execute("update task set kind='' where id=?", (parent["id"],))   # a record from before the type existed
+    parent = orchestrator.task_dict(db.task_row(con, parent["id"]))
+    assert parent["kind"] == ""
+    assert [c["kind"] for c in _divide(con, p, parent, cfg_of(p))] == ["feature", "feature"]
+
+
+def test_split_rejects_an_unknown_kind_named_by_a_part(env):
+    con, p = env
+    parent = _import_kind(con, p, "strict", "fix")
+    own = "tests/acceptance/test_strict_part.py"
+    tasks = [{"key": "strict-1", "title": "Part", "goal": "Узкая цель", "files": ["calc.py"], "accept": [own],
+              "kind": "invalid-kind"},
+             {"key": "strict-2", "title": "Finish", "goal": "Завершить часть", "files": ["calc.py"],
+              "accept": parent["accept"], "depends": ["strict-1"]}]
+    asker = Asker([plan_text(tasks, {own: "def test_part():\n    assert False\n"})])
+    with pytest.raises(planner.PlanError):
+        planner.split(con, p, parent, cfg_of(p), asker=asker, red_check=lambda *a: [], log=lambda *_: None)
+    assert any("неизвестный тип задачи" in call[2] for call in asker.calls[1:])   # the problem went back to the model
+    assert {r["key"]: r["state"] for r in db.tasks(con, p["id"])} == {"strict": "ready"}
