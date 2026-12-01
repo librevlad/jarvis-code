@@ -260,3 +260,30 @@ def test_a_crlf_checkout_of_the_owner_is_not_taken_for_edits(env):
     orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_ADD}), log=lambda *_: None)
     ev = con.execute("select data from event where kind='main'").fetchall()
     assert ev, "the accepted task must reach the base branch"
+
+
+def test_a_task_whose_remaining_models_answer_quota_waits_instead_of_spinning(env):
+    """30.11: no_orphan_acceptance went round 300+ times — the swarm had spent its share on the task, Big Pickle and
+    DeepSeek kept answering quota, and "all models answered quota" never held because the swarm was not asked."""
+    con, tmp = env
+    p = make(con, tmp, [ADD])
+    cfg = conf.load_project_config(p["path"], p["name"])
+    cfg["review"] = "off"
+    tid = db.tasks(con, p["id"])[0]["id"]
+    for n in (1, 2):                                          # m3 spends its share (per_model 2) on rejections
+        con.execute("insert into attempt(task_id, n, model, branch, worktree, base_commit, started, finished, outcome) "
+                    "values (?,?,'m3','b','w','c','s','f','rejected')", (tid, n))
+    quota = {"error": "429 Free usage limit reached", "quota": True}
+    calls = []
+
+    def spent(wt, *a, **k):
+        calls.append(a[1])
+        return {"session": "", "text": "", "tools": [], "tokens": 0, "rc": 1, "timed_out": False, "finished": False,
+                "secs": 0.1, **quota}
+    for _ in range(4):
+        row = db.task_row(con, tid)
+        if row["state"] not in ("ready", "rework"):
+            break
+        orchestrator.attempt(con, p, cfg, row, executor=spent, log=lambda *_: None)
+    assert db.task_row(con, tid)["state"] == "waiting_quota"
+    assert calls == ["m1", "m2"]                              # one round of the models left, then it waits

@@ -42,6 +42,7 @@ ONLINE_SECS = 90           # a hello within this time — the worker is on the l
 CLAIM_WAIT = 600            # a lease nobody took in 10 minutes — the worker is gone
 SILENT = 300                # a taken lease without progress for 5 minutes — the worker is gone
 KIT = ["jarvis_code", "opencode-glm.AGENTS.md"]
+SETUP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker-setup.ps1")
 
 
 # ---- the network's records ----------------------------------------------------------------------------------------
@@ -315,6 +316,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(200, kit_zip(), "application/zip")
         if self.path == "/v1/opencode":
             return self._send(200, worker_opencode_config())
+        if self.path == "/v1/setup":                      # the newest installer: an old invitation runs this one
+            with open(SETUP, encoding="utf-8") as f:
+                return self._send(200, f.read().encode("utf-8"), "text/plain; charset=utf-8")
         parts = self.path.strip("/").split("/")
         if len(parts) == 4 and parts[:2] == ["v1", "lease"] and parts[3] == "base":
             lease = _read(net_dir("leases", parts[2], "lease.json"))
