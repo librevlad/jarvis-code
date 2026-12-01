@@ -213,6 +213,18 @@ def own_config(base: dict) -> dict:
 
 
 NETWORK_CONFIG = "opencode-network.json"
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def standalone_base() -> dict:
+    """The master's part of the config for an install without a master (install.ps1 from GitHub): the repository's
+    template opencode-base.json — the rules, agents and permissions a master serves to its workers — with the
+    window's prompt from this kit's window.md."""
+    with open(os.path.join(HERE, "opencode-base.json"), encoding="utf-8") as f:
+        c = json.load(f)
+    with open(os.path.join(HERE, "window.md"), encoding="utf-8") as f:
+        c.setdefault("agents", {}).setdefault("jarvis", {"mode": "primary"})["system"] = f.read().strip()
+    return c
 
 
 def write_config(base: dict) -> str:
@@ -342,8 +354,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["config"]:                     # the installer: python -m jarvis_code.worker config <file>
-        with open(sys.argv[2], encoding="utf-8-sig") as f:
-            print(write_config(json.load(f)))
+    if sys.argv[1:2] == ["config"]:     # the installer: python -m jarvis_code.worker config <file> | --standalone
+        if sys.argv[2] == "--standalone":
+            print(write_config(standalone_base()))
+        else:
+            with open(sys.argv[2], encoding="utf-8-sig") as f:
+                print(write_config(json.load(f)))
         sys.exit(0)
     sys.exit(main())

@@ -103,12 +103,15 @@ def code_version() -> str:
 
 
 def opencode_version() -> str:
+    """The OpenCode this computer runs; without one — the version the repository is checked with
+    (jarvis_code/opencode.version, also what an install without a master takes)."""
     try:
         with open(os.path.join(conf.HOME, "agent", "node_modules", "@opencode", "cli", "package.json"),
                   encoding="utf-8") as f:
-            return json.load(f).get("version") or "2.4.2"
-    except (OSError, ValueError):
-        return "2.4.2"
+            return json.load(f)["version"]
+    except (OSError, ValueError, KeyError):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "opencode.version"), encoding="utf-8") as f:
+            return f.read().strip()
 
 
 def kit_zip() -> bytes:

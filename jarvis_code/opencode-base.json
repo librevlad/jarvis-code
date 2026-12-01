@@ -1,0 +1,198 @@
+{
+ "$schema": "https://opencode.ai/config.json",
+ "_comment": "JARVIS Code: the OpenCode config of an install without a master (install.ps1 -> worker-setup.ps1 -> worker.standalone_base). The same rules, agents and permissions the owner's master serves to workers; the window agent jarvis gets its prompt from window.md at install time. Only the free OpenCode Zen provider, no keys, no MCP servers (worker.own_config adds the local jc).",
+ "update": "disable",
+ "share": "disabled",
+ "snapshots": false,
+ "websearch": {
+  "provider": "exa"
+ },
+ "compaction": {
+  "auto": true,
+  "keep": {
+   "tokens": 15000
+  },
+  "buffer": "20%"
+ },
+ "experimental": {
+  "todo": true
+ },
+ "permissions": [
+  {
+   "action": "read",
+   "resource": "*.env",
+   "effect": "deny"
+  },
+  {
+   "action": "read",
+   "resource": "*.env.*",
+   "effect": "deny"
+  },
+  {
+   "action": "read",
+   "resource": "*.env.example",
+   "effect": "allow"
+  },
+  {
+   "action": "read",
+   "resource": "*/.secrets/*",
+   "effect": "deny"
+  },
+  {
+   "action": "read",
+   "resource": "*/.ssh/*",
+   "effect": "deny"
+  },
+  {
+   "action": "read",
+   "resource": "*-key.txt",
+   "effect": "deny"
+  },
+  {
+   "action": "read",
+   "resource": "*-token.txt",
+   "effect": "deny"
+  },
+  {
+   "action": "read",
+   "resource": "*.kdbx",
+   "effect": "deny"
+  },
+  {
+   "action": "shell",
+   "resource": "*.secrets*",
+   "effect": "deny"
+  },
+  {
+   "action": "shell",
+   "resource": "*keys.env*",
+   "effect": "deny"
+  },
+  {
+   "action": "shell",
+   "resource": "*.kdbx*",
+   "effect": "deny"
+  },
+  {
+   "action": "shell",
+   "resource": "ssh *",
+   "effect": "deny"
+  },
+  {
+   "action": "shell",
+   "resource": "scp *",
+   "effect": "deny"
+  },
+  {
+   "action": "shell",
+   "resource": "sftp *",
+   "effect": "deny"
+  },
+  {
+   "action": "shell",
+   "resource": "rsync *",
+   "effect": "deny"
+  },
+  {
+   "action": "shell",
+   "resource": "git push*",
+   "effect": "deny"
+  },
+  {
+   "action": "shell",
+   "resource": "*deploy.py*",
+   "effect": "deny"
+  },
+  {
+   "action": "shell",
+   "resource": "*deploy_*.py*",
+   "effect": "deny"
+  },
+  {
+   "action": "shell",
+   "resource": "*vault_sync*",
+   "effect": "deny"
+  }
+ ],
+ "agents": {
+  "title": {
+   "model": "{env:JC_MODEL}"
+  },
+  "summary": {
+   "model": "{env:JC_MODEL}"
+  },
+  "reviewer": {
+   "mode": "subagent",
+   "description": "Read-only code reviewer. Give it a diff, commit, branch or files; it reports bugs, risky changes and missing tests with file:line, most severe first. Use after non-trivial changes.",
+   "system": "You review code and never edit files. Read the change (git diff/log through the shell, read, grep), check it against the task, and report concrete defects first, then risks and missing tests, each with file:line and a suggested fix. Say plainly when you found nothing. Answer in Russian.",
+   "permissions": [
+    {
+     "action": "edit",
+     "resource": "*",
+     "effect": "deny"
+    },
+    {
+     "action": "subagent",
+     "resource": "*",
+     "effect": "deny"
+    }
+   ]
+  },
+  "jc-reviewer": {
+   "mode": "primary",
+   "description": "JARVIS Code: second-opinion review of one change, read-only, strict verdict format",
+   "system": "Ты — проверяющий JARVIS Code. Ты ничего не меняешь: только читаешь .jc/REVIEW.md и, если нужно, файлы проекта. Отвечай строго в формате, который там задан, по-русски.",
+   "permissions": [
+    {
+     "action": "edit",
+     "resource": "*",
+     "effect": "deny"
+    },
+    {
+     "action": "shell",
+     "resource": "*",
+     "effect": "deny"
+    },
+    {
+     "action": "subagent",
+     "resource": "*",
+     "effect": "deny"
+    }
+   ]
+  },
+  "jarvis": {
+   "mode": "primary",
+   "description": "JARVIS Code: напарник по разработке; изменения — через план, исполнителей и проверки JARVIS Code"
+  },
+  "jc-planner": {
+   "mode": "primary",
+   "description": "JARVIS Code: plans a request into small verifiable tasks with acceptance tests, read-only",
+   "system": "Ты — архитектор JARVIS Code. Ты ничего не меняешь: читаешь .jc/PLAN.md и файлы проекта и отвечаешь одним JSON-планом строго по правилам оттуда.",
+   "permissions": [
+    {
+     "action": "edit",
+     "resource": "*",
+     "effect": "deny"
+    },
+    {
+     "action": "shell",
+     "resource": "*",
+     "effect": "deny"
+    },
+    {
+     "action": "subagent",
+     "resource": "*",
+     "effect": "deny"
+    }
+   ]
+  }
+ },
+ "shell": "C:\\Program Files\\Git\\bin\\bash.exe",
+ "enabled_providers": [
+  "opencode"
+ ],
+ "model": "{env:JC_MODEL}",
+ "providers": {
+  "opencode": {}
+ }
+}

@@ -1,6 +1,9 @@
-# JARVIS Code on this computer: its own JARVIS Code and a worker of the owner's JARVIS Network (network.py, worker.py).
-# Not run by hand: `jarvis-code network invite <name>` puts this script and the invitation into one .cmd file, and
-# into one PowerShell line (network.oneliner -> worker-bootstrap.ps1 -> the master's fresh copy of this script).
+# JARVIS Code on this computer: its own JARVIS Code and, with an invitation, a worker of the owner's JARVIS Network
+# (network.py, worker.py). Two ways in, one script:
+# - without an invitation (install.ps1 from GitHub, JARVIS_STANDALONE = owner/repo): the code of the repository's
+#   main branch, the OpenCode config from its template (worker.standalone_base); no Tailscale, no network;
+# - with one: `jarvis-code network invite <name>` puts this script and the invitation into one .cmd file, and into
+#   one PowerShell line (network.oneliner -> worker-bootstrap.ps1 -> the master's fresh copy of this script).
 # Owner, 1.12.2026: «У [коллеги] должен появиться собственный полноценный JARVIS Code, а не только воркер моей сети…
 # От [коллеги] требуется только запустить команду, пройти необходимые авторизации и подтвердить участие в сети.»
 # Windows PowerShell 5.1 compatible, runs elevated. Idempotent: running it again repairs and updates the install.
@@ -11,14 +14,19 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 function Say($text) { Write-Host "  $text" -ForegroundColor Cyan }
 function Done($text) { Write-Host "  $text" -ForegroundColor Green }
 
-$inv = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:JARVIS_INVITE)) | ConvertFrom-Json
+$repo = $env:JARVIS_STANDALONE
+$standalone = [bool]$repo -and -not $env:JARVIS_INVITE
+if ($standalone) { $inv = [pscustomobject]@{ name = $env:COMPUTERNAME } }
+else { $inv = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:JARVIS_INVITE)) | ConvertFrom-Json }
 # JARVIS_ROOT and JARVIS_TEST: a trial install next to a real one (no scheduler task, PATH, shortcuts, pip, logins)
 $root = if ($env:JARVIS_ROOT) { $env:JARVIS_ROOT } else { 'C:\JARVIS\worker' }
 $test = [bool]$env:JARVIS_TEST
 $first = -not (Test-Path "$root\worker.json")
+$networked = -not $standalone -or (Test-Path "$root\worker.json")   # an invited install keeps its worker
 $interactive = [Environment]::UserInteractive -and -not $test -and -not $env:JARVIS_UNATTENDED
 Write-Host ''
 Write-Host "  JARVIS Code — установка на компьютер «$($inv.name)»" -ForegroundColor White
+if ($standalone) { Write-Host '  Займёт 5–15 минут. Окно не закрывайте: в конце оно попросит войти в браузере.' }
 Write-Host ''
 
 # Windows PowerShell 5.1 writes a BOM with -Encoding UTF8: it breaks the first line of a .cmd and json.load
@@ -58,17 +66,18 @@ if ($LASTEXITCODE -ne 0 -and -not $test) {
     & $pyc -m pip install --disable-pip-version-check -q pytest pytest-xdist
 }
 $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
-if (-not (Test-Path $tsExe)) {
+if (-not $standalone -and -not (Test-Path $tsExe)) {
     Say 'Ставлю Tailscale…'
     Invoke-WebRequest -UseBasicParsing -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile "$tmp\tailscale-setup.msi"
     Start-Process msiexec.exe -ArgumentList "/i `"$tmp\tailscale-setup.msi`" /quiet /norestart" -Wait
 }
 Refresh-Path
-Done 'Git, Python и Tailscale на месте.'
+Done ($(if ($standalone) { 'Git и Python на месте.' } else { 'Git, Python и Tailscale на месте.' }))
 
 # 2. The owner's computer through Tailscale: with a key in the invitation — no login; otherwise the person here logs
 #    in with his own account (Google is fine) and, when he is outside the owner's tailnet, accepts the owner's shared
 #    computer (the bootstrap of the one-line invitation does both before this script).
+if (-not $standalone) {
 $st = TsState
 if (-not $st -or $st.BackendState -ne 'Running') {
     if ($inv.tailscale_key) {
@@ -112,23 +121,43 @@ if (-not $env:JARVIS_SETUP_FRESH) {
         }
     } catch { Say 'Свежую версию установщика взять не вышло — продолжаю этой.' }
 }
+}
 
-# 3. JARVIS Code from the master (git archive of jarvis_code: no projects, memory or keys of the owner) and OpenCode.
+# 3. JARVIS Code — from the master (git archive of jarvis_code: no projects, memory or keys of the owner) or, without
+#    an invitation, the repository's main branch from GitHub (JARVIS_KIT_ZIP: a local zip instead, for a trial) — and
+#    OpenCode.
 New-Item -ItemType Directory -Force -Path "$root\kit", "$root\agent", "$root\logs", "$root\work", "$root\bin" | Out-Null
 $zip = "$root\kit\download.zip"
-$r = Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$($inv.master)/v1/code" -OutFile $zip -PassThru
-$ver = [string]$r.Headers['X-JC-Version']
-if (-not $ver) { $ver = 'first' }
-if (Test-Path "$root\kit\$ver") { Remove-Item -Recurse -Force "$root\kit\$ver" }
-Expand-Archive -Path $zip -DestinationPath "$root\kit\$ver" -Force
+if ($standalone) {
+    Say 'Скачиваю JARVIS Code…'
+    $ver = ''
+    try { $ver = [string](Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$repo/commits/main").sha } catch { }
+    if (-not $ver) { $ver = 'main-' + (Get-Date -Format 'yyyyMMddHHmm') }
+    if ($env:JARVIS_KIT_ZIP) { Copy-Item $env:JARVIS_KIT_ZIP $zip -Force }
+    else { Invoke-WebRequest -UseBasicParsing -Uri "https://codeload.github.com/$repo/zip/refs/heads/main" -OutFile $zip }
+    $unz = "$root\kit\unzip"
+    if (Test-Path $unz) { Remove-Item -Recurse -Force $unz }
+    Expand-Archive -Path $zip -DestinationPath $unz -Force
+    $top = Get-ChildItem $unz -Directory | Select-Object -First 1      # GitHub puts everything into <repo>-main\
+    if (Test-Path "$root\kit\$ver") { Remove-Item -Recurse -Force "$root\kit\$ver" }
+    Move-Item $top.FullName "$root\kit\$ver"
+    Remove-Item -Recurse -Force $unz
+} else {
+    $r = Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$($inv.master)/v1/code" -OutFile $zip -PassThru
+    $ver = [string]$r.Headers['X-JC-Version']
+    if (-not $ver) { $ver = 'first' }
+    if (Test-Path "$root\kit\$ver") { Remove-Item -Recurse -Force "$root\kit\$ver" }
+    Expand-Archive -Path $zip -DestinationPath "$root\kit\$ver" -Force
+    Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$($inv.master)/v1/opencode" -OutFile "$root\opencode-master.json"
+}
 Remove-Item $zip
 Set-Content -Path "$root\kit\current.txt" -Value $ver -NoNewline -Encoding ASCII
-Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$($inv.master)/v1/opencode" -OutFile "$root\opencode-master.json"
 if (Test-Path "$root\kit\$ver\opencode-glm.AGENTS.md") { Copy-Item "$root\kit\$ver\opencode-glm.AGENTS.md" "$root\opencode-glm.AGENTS.md" -Force }
 # OpenCode: the same version as the master's, its ready Windows binary straight from the npm registry (tar is part
 # of Windows 10+). Kept at the path the code expects: agent\node_modules\@opencode\cli-windows-x64\bin.
-$pkg = Get-Content "$root\kit\$ver\agent\package.json" -Raw | ConvertFrom-Json
-$ocv = [string]$pkg.dependencies.'@opencode/cli'
+if (Test-Path "$root\kit\$ver\agent\package.json") {
+    $ocv = [string](Get-Content "$root\kit\$ver\agent\package.json" -Raw | ConvertFrom-Json).dependencies.'@opencode/cli'
+} else { $ocv = (Get-Content "$root\kit\$ver\jarvis_code\opencode.version" -Raw).Trim() }
 $bin = "$root\agent\node_modules\@opencode\cli-windows-x64\bin"
 $oc = "$bin\opencode.exe"
 $have = ''
@@ -177,11 +206,17 @@ Write-NoBom "$root\bin\jarvis-code" ("#!/bin/sh`n# jarvis-code for Git Bash: the
     "PYTHONPATH=`"$rootSh/kit/`$V`" JC_HOME='$rootSh' PYTHONSAFEPATH=1 PYTHONIOENCODING=utf-8 exec '$pycSh' -m jarvis_code `"`$@`"`n")
 # the OpenCode config: the master's rules and agents (no key or MCP server of the owner) + this computer's own
 # window agent and MCP server `jc` (worker.own_config — the same code the worker uses after every update)
-& "$root\jc-python.cmd" -m jarvis_code.worker config "$root\opencode-master.json" | Out-Null
+if ($standalone) {
+    & "$root\jc-python.cmd" -m jarvis_code.worker config --standalone | Out-Null
+} else {
+    & "$root\jc-python.cmd" -m jarvis_code.worker config "$root\opencode-master.json" | Out-Null
+}
 if ($LASTEXITCODE -ne 0) { throw 'Настройка OpenCode не собралась.' }
-Remove-Item "$root\opencode-master.json"
-$cfg = @{ name = $inv.name; masters = @(@{ url = $inv.master; token = $inv.token; worker = $inv.worker }) }
-Write-NoBom "$root\worker.json" ($cfg | ConvertTo-Json -Depth 5)
+if (-not $standalone) {
+    Remove-Item "$root\opencode-master.json"
+    $cfg = @{ name = $inv.name; masters = @(@{ url = $inv.master; token = $inv.token; worker = $inv.worker }) }
+    Write-NoBom "$root\worker.json" ($cfg | ConvertTo-Json -Depth 5)
+}
 # the real account from Windows itself: in an SSH session USERDOMAIN is WORKGROUP, a name that maps to nothing
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 icacls $root /grant "${me}:(OI)(CI)M" /T /Q | Out-Null
@@ -213,7 +248,7 @@ if ($interactive -and -not ((Test-Path $auth) -and ((Get-Content $auth -Raw) -ma
 }
 
 # 6. Taking part in the owner's network is the choice of the person here, asked once; the PAUSE file is "no".
-if ($first -and $interactive) {
+if ($first -and $interactive -and -not $standalone) {
     Write-Host ''
     Say 'Сеть JARVIS: когда ваш компьютер свободен, он может делать задачи сети владельца вашими бесплатными моделями.'
     Say 'Ваши проекты всегда первые, ваши файлы, проекты и ключи в сеть не уходят; пауза — одним ярлыком.'
@@ -235,7 +270,8 @@ if (-not $test) {
     if (($userPath -split ';') -notcontains "$root\bin") {
         [Environment]::SetEnvironmentVariable('Path', (($userPath.TrimEnd(';') + ";$root\bin").TrimStart(';')), 'User')
     }
-    # 9. The worker: at logon and every 10 minutes (one instance); after a reboot or a lost network it comes back.
+    # 9. The worker (an invited install): at logon and every 10 minutes; after a reboot or a lost network it comes back.
+    if ($networked) {
     $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$root\worker-run.vbs`""
     $logon = New-ScheduledTaskTrigger -AtLogOn -User $me
     $every = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 10) -RepetitionDuration (New-TimeSpan -Days 3650)
@@ -245,6 +281,7 @@ if (-not $test) {
         Set-ScheduledTask -TaskPath '\JARVIS\' -TaskName 'worker' -Action $action -Trigger @($logon, $every) -Settings $settings -Principal $principal | Out-Null
     } else {
         Register-ScheduledTask -TaskPath '\JARVIS\' -TaskName 'worker' -Action $action -Trigger @($logon, $every) -Settings $settings -Principal $principal -Description 'JARVIS Code: worker of JARVIS Network, updates' | Out-Null
+    }
     }
     # 10. Shortcuts: own JARVIS Code, and one click to pause and to resume the network.
     Write-NoBom "$root\pause-toggle.cmd" @"
@@ -261,19 +298,25 @@ timeout /t 3 >nul
 "@
     $desk = [Environment]::GetFolderPath('Desktop')
     $shell = New-Object -ComObject WScript.Shell
-    $lnk = $shell.CreateShortcut("$desk\JARVIS — пауза или работа.lnk")
-    $lnk.TargetPath = "$root\pause-toggle.cmd"
-    $lnk.WorkingDirectory = $root
-    $lnk.Save()
+    if ($networked) {
+        $lnk = $shell.CreateShortcut("$desk\JARVIS — пауза или работа.lnk")
+        $lnk.TargetPath = "$root\pause-toggle.cmd"
+        $lnk.WorkingDirectory = $root
+        $lnk.Save()
+    }
     $lnk = $shell.CreateShortcut("$desk\JARVIS Code.lnk")
     $lnk.TargetPath = "$root\bin\jarvis-code.cmd"
     $lnk.WorkingDirectory = $env:USERPROFILE
     $lnk.Save()
-    Start-ScheduledTask -TaskPath '\JARVIS\' -TaskName 'worker'
+    if ($networked) { Start-ScheduledTask -TaskPath '\JARVIS\' -TaskName 'worker' }
 }
 
 Write-Host ''
 Done "Готово. Ваш JARVIS Code: ярлык «JARVIS Code» на рабочем столе или команда jarvis-code в папке проекта (в новом окне терминала)."
-Done 'Он работает и без компьютера владельца; обновления приходят сами, когда тот на связи.'
-Done "В сети JARVIS этот компьютер — «$($inv.worker)»; пауза и продолжение — ярлык «JARVIS — пауза или работа»."
+if ($standalone) {
+    Done 'Обновить JARVIS Code — та же команда установки ещё раз.'
+} else {
+    Done 'Он работает и без компьютера владельца; обновления приходят сами, когда тот на связи.'
+    Done "В сети JARVIS этот компьютер — «$($inv.worker)»; пауза и продолжение — ярлык «JARVIS — пауза или работа»."
+}
 Write-Host ''

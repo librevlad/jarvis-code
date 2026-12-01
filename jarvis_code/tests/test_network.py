@@ -327,3 +327,28 @@ def test_the_one_line_invitation_fits_a_chat_message_and_parses(env, monkeypatch
     text = Path(plain).read_bytes().decode("utf-8")
     assert json.loads(base64.b64decode(text.split("set JARVIS_INVITE=")[1].split("\r\n")[0]))["master"] \
         == "http://laptop.tail1.ts.net:18400"                    # inside the owner's tailnet — the name, as before
+
+
+def test_an_install_without_a_master_builds_its_config_from_the_repository(env, monkeypatch, tmp_path):
+    """Owner, 1.12.2026: «напиши нормальный readme… чтобы даже моей маме было понятно как это установить»: an
+    install from GitHub (install.ps1) has no master to take the config from — the repository's template is enough:
+    the window's agent with window.md, only the free OpenCode Zen provider, no keys, no owner's hosts; the same
+    own_config on top; the OpenCode version from the repository."""
+    monkeypatch.setattr(conf, "HOME", str(tmp_path))
+    base = worker.standalone_base()
+    window = Path(worker.HERE, "window.md").read_text(encoding="utf-8").strip()
+    assert base["agents"]["jarvis"]["system"] == window and base["enabled_providers"] == ["opencode"]
+    text = json.dumps(base, ensure_ascii=False)
+    for private in ("apiKey", "api_key", "homepc", "icg-micro", "local-ai", "exbla", "mcp"):
+        assert private not in text, private
+    (tmp_path / "jc-python.cmd").write_text("@echo off\n", encoding="utf-8")
+    worker.write_config(base)
+    own = json.loads((tmp_path / "opencode-jarvis-code.json").read_text(encoding="utf-8"))
+    assert own["default_agent"] == "jarvis" and "jc" in own["mcp"]["servers"]
+    assert network.opencode_version() == Path(worker.HERE, "opencode.version").read_text(encoding="utf-8").strip()
+    install = Path(worker.HERE).parent / "install.ps1"
+    assert "raw.githubusercontent.com" in install.read_text(encoding="utf-8")
+    for script in (install, Path(network.SETUP)):
+        copy = tmp_path / script.name
+        copy.write_text(script.read_text(encoding="utf-8"), encoding="utf-8-sig")
+        assert ps_parse_errors(copy) == "0", script.name
