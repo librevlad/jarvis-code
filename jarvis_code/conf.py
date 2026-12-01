@@ -9,7 +9,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))         # this copy of the code
 # JC_HOME: where the environment lives — OpenCode, the swarm venv, keys, the profile. The live JARVIS Code runs from
-# the checkout it develops itself in (C:\work\jc-self) with the environment of C:\work\local-ai (autopilot.py).
+# the checkout it develops itself in (C:\work\jarvis-code) with the environment of C:\work\local-ai (autopilot.py).
 HOME = os.environ.get("JC_HOME") or ROOT
 # JC_PROFILE moves everything (database, worktrees, OpenCode's own data and its background server) elsewhere: tests
 # and trial runs must not touch the owner's profile.
