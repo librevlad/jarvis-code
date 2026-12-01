@@ -29,6 +29,8 @@ from . import conf, context, db, gates, gitops, procs, project, review, runner
 DEFAULT_PLANNERS = ["codex", "swarm/smart", "opencode/big-pickle"]
 DEFAULT_CRITICS = ["swarm/smart", "opencode/deepseek-v4.1-flash-free", "codex"]
 MAX_LIMIT = {"files": 20, "lines": 1500}
+# Типы задач. Отсутствие "kind" у задачи означает feature; иное явное значение — ошибка плана.
+KINDS = ("feature", "fix", "refactor", "test", "docs", "chore")
 
 # python_of перенесён в gates; оставляем совместимое имя planner.python_of.
 python_of = gates.python_of
@@ -54,13 +56,16 @@ RULES = """## Правила плана
    мнение обязательно.
 8. Неясное — вопросом в "questions", а план — по лучшему пониманию, с допущениями в "assumptions".
 9. Ключи задач — латиница, цифры, - _ . (до 40 символов), не повторяют уже занятые: {taken}.
+10. "kind" — тип задачи: feature (по умолчанию), fix, refactor, test, docs или chore. Задача без этого поля — feature;
+    другое значение — ошибка плана. При разбиении части наследуют тип исходной задачи, если не назвали свой.
 
 ## Формат ответа — только один блок ```json
 {{"summary": "что будет сделано, 1–3 предложения",
  "questions": [], "assumptions": [],
  "acceptance_files": {{"tests/acceptance/test_<ключ>.py": "<текст теста>"}},
  "tasks": [{{"key": "…", "title": "…", "goal": "…", "files": ["…"], "new_files": ["…"],
-            "accept": ["tests/acceptance/test_<ключ>.py"], "depends": [], "limits": {{}}, "critical": false}}]}}"""
+            "accept": ["tests/acceptance/test_<ключ>.py"], "depends": [], "limits": {{}}, "critical": false,
+            "kind": "feature"}}]}}"""
 
 CRITIC_GUIDE = """Ты — критик плана JARVIS Code. Сверь план с просьбой и проектом. «исправить» ставь только если:
 - просьба выполнена не полностью (чего-то из неё нет ни в одной задаче);
@@ -181,6 +186,9 @@ def validate(plan: dict, wt: str, cfg: dict, taken: set, red_check=None) -> list
                 problems.append(f"{k}: зависит от неизвестной задачи {d}")
         if not str(t.get("goal") or "").strip():
             problems.append(f"{k}: нет цели (goal)")
+        if "kind" in t and t.get("kind") not in KINDS:
+            problems.append(f"{k}: kind «{t.get('kind')}» — неизвестный тип задачи, допустимо: "
+                            + ", ".join(KINDS))
         files, new = t.get("files") or [], set(t.get("new_files") or [])
         if not files:
             problems.append(f"{k}: не указаны файлы (files)")
@@ -619,7 +627,12 @@ def split(con, prow, task: dict, cfg: dict, asker=None, red_check=None, log=prin
     with gitops.integ_lock(prow["name"]):
         integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"],
                                           project.wt_root(prow["name"]))
-        gitops.sync_with_base(integ, prow["base"])          # the check looks at the code the owner has now
+        try:
+            gitops.sync_with_base(integ, prow["base"])      # the check looks at the code the owner has now
+        except gitops.GitError as ex:
+            if gitops.is_repo(integ):                       # a real conflict still stops everything untouched
+                raise
+            log(f"git недоступен, ветку интеграции не обновил: {str(ex)[:200]}")
     tests = []
     for a in task["accept"]:
         tests.append(f"--- {a}\n" + context.read(os.path.join(integ, *a.split("/")), 8000))
@@ -639,9 +652,20 @@ def split(con, prow, task: dict, cfg: dict, asker=None, red_check=None, log=prin
     # для отсутствующих проектных значений — обычные пределы 8 файлов / 400 строк.
     _proj_limits = cfg.get("limits") or {}
     parent_limits = {"files": _proj_limits.get("files", 8), "lines": _proj_limits.get("lines", 400)}
+    own_limits = task.get("limits")
+    if isinstance(own_limits, str):                       # a row read before its columns were decoded
+        own_limits = db.loads(own_limits, {})
+    if not isinstance(own_limits, dict):
+        own_limits = {}
     for _k in ("files", "lines"):
-        if (task.get("limits") or {}).get(_k) is not None:
-            parent_limits[_k] = (task.get("limits") or {})[_k]
+        if own_limits.get(_k) is not None:
+            parent_limits[_k] = own_limits[_k]
+
+    # Тип задачи для частей: явно заданный допустимый тип части сохраняется, остальные наследуют тип родителя,
+    # а у старой задачи без kind (пусто или мусор в старом журнале) — общий default feature.
+    parent_kind = task.get("kind")
+    if not isinstance(parent_kind, str) or parent_kind not in KINDS:
+        parent_kind = "feature"
 
     def check(plan: dict) -> list:
         given = dict(plan.get("acceptance_files") or {})
@@ -688,6 +712,8 @@ def split(con, prow, task: dict, cfg: dict, asker=None, red_check=None, log=prin
                     t["parent"] = task["key"]
                     t["parent_goal"] = common_goal            # what a model sent here is not trusted
                     t.setdefault("critical", bool(task.get("critical")))
+                    if "kind" not in t:                       # a part without its own type inherits the parent's
+                        t["kind"] = parent_kind
                     # наследование пропущенных пределов от действующего предела родителя (по размерности)
                     child = t.get("limits") or {}
                     if not isinstance(child, dict):
