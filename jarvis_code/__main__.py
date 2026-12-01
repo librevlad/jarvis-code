@@ -31,12 +31,14 @@ rem Bare `jarvis-code` opens the OpenCode window in the current folder; `jarvis-
 setlocal
 set "PYTHONPATH={root}"
 set "JC_HOME={home}"
+rem the folder it is run in must not shadow this jarvis_code (a checkout of jc-self or local-ai)
+set "PYTHONSAFEPATH=1"
 set "PYTHONIOENCODING=utf-8"
 "{python}" -m jarvis_code %*
 """
 SH_SHIM = """#!/bin/sh
 # jarvis-code for Git Bash: the same command as jarvis-code.cmd (C:/work/local-ai/jarvis_code/README.md).
-PYTHONPATH='{root}' JC_HOME='{home}' PYTHONIOENCODING=utf-8 exec '{python}' -m jarvis_code "$@"
+PYTHONPATH='{root}' JC_HOME='{home}' PYTHONSAFEPATH=1 PYTHONIOENCODING=utf-8 exec '{python}' -m jarvis_code "$@"
 """
 
 

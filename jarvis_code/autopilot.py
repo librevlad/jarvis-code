@@ -330,6 +330,67 @@ def control(name: str, pc: dict, caller, done: list) -> bool:
     return True                            # the loop owns the backlog: goals come from it
 
 
+STABLE_AGE = 1800
+
+
+def _git(args, cwd) -> str:
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=120, creationflags=conf.NO_WINDOW)
+    if p.returncode:
+        raise RuntimeError((p.stderr or p.stdout).strip()[-300:])
+    return p.stdout.strip()
+
+
+def advance_stable(check=None, now=None) -> str:
+    """The single line of JARVIS Code is jc-self (owner, 1.12.2026). What runs it — this autopilot, the network
+    service, the workers' kit, the jarvis-code command and the window — runs from a stable copy of that line
+    (autopilot.json "stable": {"path", "source", "project"}), which follows it with a delay: a head of the source
+    that stayed its head for STABLE_AGE while the live run did not crash goes to the stable copy, and the stable copy
+    must start (import every module, `status`) or it goes back to where it was."""
+    st = config().get("stable") or {}
+    path, source, proj = st.get("path"), st.get("source"), st.get("project") or "jc-self"
+    if not path or not source or not os.path.isdir(path) or not os.path.isdir(source):
+        return "no_stable"
+    now = time.time() if now is None else now
+    head, cur = _git(["rev-parse", "HEAD"], source), _git(["rev-parse", "HEAD"], path)
+    if head == cur:
+        return "same"
+    runs = _runs()
+    seen = runs.setdefault("_stable", {})
+    if seen.get("bad") == head:
+        return "bad"                                          # this commit already failed to start here
+    if seen.get("candidate") != head:
+        seen.update(candidate=head, since=now)
+        _save_runs(runs)
+        return "waiting"
+    if now - float(seen.get("since") or now) < STABLE_AGE:
+        return "waiting"
+    last = runs.get(proj) or {}
+    log_file = os.path.join(conf.PROFILE, "logs", f"{proj}.log")
+    if last and CRASH in _log_tail(log_file, int(last.get("offset", 0))):
+        return "live_crashed"
+    _git(["checkout", "-q", "--detach", head], path)
+    if check is None:
+        from . import orchestrator
+        check = orchestrator.smoke
+    problem = check(path, proj)
+    if problem:
+        _git(["checkout", "-q", "--detach", cur], path)
+        seen["bad"] = head
+        _save_runs(runs)
+        log(f"устойчивая копия: {head[:8]} не запустилась — осталась {cur[:8]}: {problem[:300]}")
+        return "rolled_back"
+    seen.pop("candidate", None)
+    _save_runs(runs)
+    log(f"устойчивая копия {path}: {cur[:8]} → {head[:8]} (новый код jc-self проработал {STABLE_AGE // 60} мин без сбоя)")
+    return "advanced"
+
+
+def _save_runs(runs: dict) -> None:
+    with open(_runs_path(), "w", encoding="utf-8") as f:
+        json.dump(runs, f, ensure_ascii=False, indent=1)
+
+
 def tick(caller=call, is_online=online, router=None, spawner=None) -> list:
     """One pass over the projects; returns what was done, for the log and the tests."""
     router, spawner = router or ensure_router, spawner or spawn
@@ -342,6 +403,11 @@ def tick(caller=call, is_online=online, router=None, spawner=None) -> list:
         return ["offline"]
     if router() == "started":
         done.append("router_started")
+    try:
+        if advance_stable() in ("advanced", "rolled_back"):
+            done.append("stable")
+    except Exception as ex:                                 # noqa: BLE001 — the stable copy must not stop the queue
+        log(f"устойчивая копия: сбой: {type(ex).__name__}: {str(ex)[:300]}")
     try:
         network_tick(projects, spawner, done)
     except Exception as ex:                                 # noqa: BLE001 — the network must not stop the queue

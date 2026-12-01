@@ -126,8 +126,10 @@ def test_install_puts_the_command_for_powershell_cmd_and_git_bash(tmp_path):
     assert names == ["jarvis-code", "jarvis-code.cmd"]
     cmd = (tmp_path / "jarvis-code.cmd").read_bytes()
     assert b"\r\n" in cmd and b"-m jarvis_code %*" in cmd and conf.ROOT.encode() in cmd
+    assert b'set "PYTHONSAFEPATH=1"' in cmd               # a checkout in the current folder does not shadow it
     sh = (tmp_path / "jarvis-code").read_bytes()
     assert sh.startswith(b"#!/bin/sh\n") and b"\r" not in sh and b'-m jarvis_code "$@"' in sh
+    assert b"PYTHONSAFEPATH=1" in sh
 
 
 def test_modal_account_from_config_builds_the_address(tmp_path, monkeypatch):

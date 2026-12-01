@@ -287,3 +287,34 @@ def test_a_task_whose_remaining_models_answer_quota_waits_instead_of_spinning(en
         orchestrator.attempt(con, p, cfg, row, executor=spent, log=lambda *_: None)
     assert db.task_row(con, tid)["state"] == "waiting_quota"
     assert calls == ["m1", "m2"]                              # one round of the models left, then it waits
+
+
+def test_the_stable_copy_follows_the_single_line_with_a_delay_and_a_start_check(env, tmp_path):
+    """Owner, 1.12.2026: the single line of JARVIS Code is jc-self; what runs it runs from a stable copy that
+    follows it: a head that stayed for STABLE_AGE goes there if it starts, otherwise the copy stays where it was."""
+    con, tmp = env
+    src = str(tmp_path / "jc-self")
+    gitops.git(["init", "-q", "-b", "main", src], str(tmp_path))
+    Path(src, "a.py").write_text("v = 1\n", encoding="utf-8")
+    gitops.git(["add", "-A"], src)
+    gitops.git(["commit", "-q", "-m", "one"], src)
+    stable = str(tmp_path / "jc-stable")
+    gitops.git(["worktree", "add", "-q", "--detach", stable, "HEAD"], src)
+    Path(conf.PROFILE).mkdir(parents=True, exist_ok=True)
+    Path(conf.PROFILE, "autopilot.json").write_text(json.dumps({"projects": {}, "stable": {
+        "path": stable, "source": src, "project": "jc-self"}}), encoding="utf-8")
+    assert autopilot.advance_stable(check=lambda p, n: "", now=1000.0) == "same"
+    Path(src, "a.py").write_text("v = 2\n", encoding="utf-8")
+    gitops.git(["commit", "-q", "-am", "two"], src)
+    two = gitops.head(src)
+    assert autopilot.advance_stable(check=lambda p, n: "", now=1000.0) == "waiting"        # just seen
+    assert autopilot.advance_stable(check=lambda p, n: "", now=1000.0 + 60) == "waiting"   # not long enough
+    assert autopilot.advance_stable(check=lambda p, n: "", now=1000.0 + autopilot.STABLE_AGE + 1) == "advanced"
+    assert gitops.head(stable) == two
+    Path(src, "a.py").write_text("v = (\n", encoding="utf-8")
+    gitops.git(["commit", "-q", "-am", "broken"], src)
+    autopilot.advance_stable(check=lambda p, n: "", now=5000.0)
+    assert autopilot.advance_stable(check=lambda p, n: "SyntaxError", now=5000.0 + autopilot.STABLE_AGE + 1) == \
+        "rolled_back"
+    assert gitops.head(stable) == two                                                      # stays on what works
+    assert autopilot.advance_stable(check=lambda p, n: "", now=9999999.0) == "bad"         # not retried
