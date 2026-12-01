@@ -1,122 +1,165 @@
-# JARVIS Code
+<h1 align="center">JARVIS Code</h1>
 
-**Бесплатный помощник-программист для Windows.** Вы пишете обычными словами, что нужно сделать. JARVIS Code составляет план, пишет код руками бесплатных моделей ИИ, сам проверяет его тестами и показывает, что получилось. Похож на Claude Code, но не требует платной подписки.
+<p align="center">A free AI coding agent for Windows. It plans, writes and tests code with free models.</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" /></a>
+  <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-informational?style=flat-square" />
+  <img alt="Models: free" src="https://img.shields.io/badge/models-free-success?style=flat-square" />
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> |
+  <a href="README.ru.md">Русский</a>
+</p>
+
+You say what you need in plain words. JARVIS Code splits it into small tasks, each with its own acceptance test, has free models write the code, checks the result itself, and asks you before anything lands in your main branch. It works like Claude Code, without a paid subscription.
 
 ```text
-вы: «Сделай программу, которая переименовывает фото по дате съёмки»
-JARVIS Code: вот план из трёх шагов, у каждого — проверка. Делаю?
-вы: «Да»
-...через несколько минут...
-JARVIS Code: готово, все проверки прошли. Принять?
+you:          Make a program that renames photos by the date they were taken
+JARVIS Code:  Here is a plan of three tasks, each with a test. Go?
+you:          Yes
+              …a few minutes later…
+JARVIS Code:  Done, all checks passed. Accept?
 ```
 
 ---
 
-## Что понадобится
+### Installation
 
-- Компьютер с **Windows 10 или 11**.
-- Интернет.
-- Около **1 ГБ** свободного места.
-- Аккаунт, чтобы войти на сайт OpenCode, — так включаются бесплатные модели. Какими аккаунтами можно войти, сайт покажет сам.
-- 15 минут.
-
-Больше ничего ставить заранее не нужно: установка сама поставит всё, что нужно.
-
-## Установка — одна команда
-
-**1. Откройте PowerShell.** Нажмите клавишу **Windows** (с флажком), наберите `PowerShell` и нажмите **Enter**. Откроется окно с мигающим курсором.
-
-**2. Вставьте команду.** Скопируйте строку ниже, щёлкните в окне PowerShell **правой кнопкой мыши** — строка вставится. Нажмите **Enter**.
+Open **PowerShell** (press the Windows key, type `PowerShell`, press Enter), paste this line and press Enter:
 
 ```powershell
 irm https://raw.githubusercontent.com/librevlad/jarvis-code/main/install.ps1 | iex
 ```
 
-**3. Разрешите установку.** Windows спросит: «Разрешить этому приложению вносить изменения?» — нажмите **«Да»**. Откроется второе окно, и установка пойдёт сама, 5–15 минут. Окно ставит Git, Python и OpenCode — это программы, на которых работает JARVIS Code. Нажимать ничего не нужно.
+1. Windows asks "Do you want to allow this app to make changes?" — click **Yes**. A second window opens and installs everything by itself in 5–15 minutes: Git, Python 3.13, OpenCode and JARVIS Code.
+2. At the end a browser opens: sign in to **OpenCode Zen** and confirm the code shown in the window. This gives you the free models on your own account. You can skip it; the models then work with a smaller daily limit.
+3. Done: a **JARVIS Code** shortcut appears on your desktop.
 
-**4. Войдите в OpenCode Zen.** В конце откроется браузер. Войдите и подтвердите код, который показан в окне установки. Так вы получаете бесплатные модели ИИ на свой аккаунт. Этот шаг можно пропустить: модели работают и без входа, но с меньшим дневным лимитом.
+> [!TIP]
+> The installer adds `C:\JARVIS\worker\bin` to your user `PATH`, so the `jarvis-code` command works in any **new** terminal window.
 
-**5. Готово.** В окне появится «Готово», а на рабочем столе — ярлык **«JARVIS Code»**.
+Requirements: Windows 10 or 11, an internet connection, about 1 GB of disk space, and an account to sign in to the OpenCode website (the site shows which ones it accepts). Nothing else needs to be installed beforehand.
 
-## Как пользоваться
+To **update**, run the same line again: your projects and settings stay. To **uninstall**, delete the `JARVIS Code` shortcut and the `C:\JARVIS` folder; if the computer joined a network (see below), also delete the `\JARVIS\worker` task in Task Scheduler. Your projects in `C:\work` and notes in `Documents\JARVIS` stay until you delete them.
 
-**Открыть.** Дважды щёлкните ярлык «JARVIS Code». Откроется окно с чатом. Пишите в нём по-русски, как человеку.
+#### Installation directory
 
-**Новый проект с нуля.** Напишите, например:
+Everything goes to `C:\JARVIS\worker`:
 
-> Создай новый проект photo-dates: программа переименовывает фотографии в папке по дате съёмки.
+| Folder | What is inside |
+| --- | --- |
+| `kit\<version>` | JARVIS Code itself |
+| `agent` | OpenCode |
+| `agent-data\jarvis-code` | your task queue, journals and OpenCode sign-in |
+| `bin` | the `jarvis-code` command |
 
-Имя проекта пишите латиницей, без пробелов. JARVIS Code создаст папку `C:\work\photo-dates` и составит план: несколько небольших задач, у каждой — своя проверка. Посмотрите план и ответьте **«да»**. Работа пойдёт сама, в фоне; окно можно закрыть.
+### Usage
 
-**Свой существующий проект.** Откройте папку проекта в Проводнике, щёлкните по пустому месту правой кнопкой → «Открыть в Терминале» (в Windows 10 — с нажатой клавишей Shift → «Открыть окно PowerShell здесь») и наберите `jarvis-code`. Попросите «подключи эту папку» — и дальше так же. Папка должна быть git-репозиторием: в обычной папке JARVIS Code так и скажет.
+Double-click the **JARVIS Code** shortcut, or type `jarvis-code` in a project folder. A chat window opens. Its prompts are in Russian; write to it in Russian or English.
 
-**Узнать, как дела.** Спросите «что с проектом?». JARVIS Code расскажет, что сделано, что в работе и что ждёт вашего решения.
+- **New project.** Write: *Create a new project photo-dates: a program that renames photos in a folder by the date they were taken.* The project name must be Latin letters, digits, `-`, `_` or `.`. JARVIS Code creates `C:\work\photo-dates` and shows a plan. Answer *yes* and the work runs in the background; you can close the window.
+- **Existing project.** Open a terminal in the folder (it must be a git repository) and type `jarvis-code`, then ask: *connect this folder*.
+- **Progress.** Ask *what is the status?*
+- **Accepting work.** Finished tasks wait on a separate integration branch. Say *accept* and they go to your main branch. Nothing lands there without your word.
 
-**Принять работу.** Готовые задачи сначала лежат отдельно, в «ветке интеграции». Когда всё устраивает, скажите **«прими»** — изменения попадут в основную ветку проекта. Ничего не попадает туда без вашего слова.
+The same from the command line:
 
-## Обновление
-
-Запустите ту же команду установки ещё раз. Ваши проекты и настройки останутся на месте.
-
-## Бесплатные модели и их лимиты
-
-JARVIS Code работает на бесплатных моделях [OpenCode Zen](https://opencode.ai/zen) (например, Big Pickle и DeepSeek Flash). Он сам выбирает модель под задачу, а если одна недоступна — переходит к следующей.
-
-- **У бесплатных моделей есть дневной лимит.** Сообщение «Free usage limit reached» значит, что лимит на сегодня кончился. Задачи не теряются: они ждут. Когда лимит вернётся (обычно на следующий день), напишите в окне «продолжи работу».
-- **Приватность.** Ваш код и просьбы уходят к поставщикам моделей, а бесплатные модели могут сохранять запросы. Не давайте JARVIS Code пароли, ключи и код, который нельзя показывать посторонним. Условия — на сайте OpenCode Zen.
-
-## Если что-то пошло не так
-
-| Что случилось | Что сделать |
-|---|---|
-| Окно установки закрылось с ошибкой | Запустите команду ещё раз: уже поставленное установка пропустит и доделает остальное |
-| «jarvis-code» не находится | Закройте окно терминала и откройте новое — команда видна только в новых окнах |
-| «Free usage limit reached» | Лимит бесплатных моделей на сегодня кончился. Завтра напишите «продолжи работу» |
-| Вход в OpenCode Zen не получился | Запустите установку ещё раз — она снова предложит войти |
-| Нужно на Mac или Linux | Пока только Windows |
-
-## Удаление
-
-1. Удалите ярлык «JARVIS Code» с рабочего стола и папку `C:\JARVIS`.
-2. Ваши проекты в `C:\work` и заметки в `Документы\JARVIS` остаются — удалите их сами, если не нужны.
-3. Git и Python, если они больше не нужны, удаляются как обычные программы: «Параметры» → «Приложения».
-
----
-
-## Как это устроено
-
-```text
-вы ──► окно JARVIS Code (OpenCode, агент jarvis)
-          │  просьба
-          ▼
-       планировщик ──► небольшие задачи, у каждой — приёмочный тест
-          │
-          ▼
-       исполнители (бесплатные модели) — каждый в своей копии кода
-          │
-          ▼
-       проверки В0–В3: тесты, границы задачи, секреты, второе мнение
-          │
-          ▼
-       принятое ──► ветка интеграции ──► «прими» ──► основная ветка
+```powershell
+jarvis-code                                  # the chat window in the current folder
+jarvis-code new photo-dates "rename photos by date"
+jarvis-code init my-app                      # an existing git repository in the current folder
+jarvis-code do my-app "add a --dry-run flag" # request -> plan (add --yes to approve and start)
+jarvis-code status my-app
+jarvis-code accept my-app                    # accepted work -> main branch
 ```
 
-- **Программа, а не модель, решает, что готово.** Задача принята, только если её тесты действительно прошли и она не вышла за свои границы.
-- **Ошибки становятся проверками.** Повторяющийся промах исполнителя превращается в новую проверку или правило — так JARVIS Code улучшает сам себя.
-- **Работа идёт в фоне** и не зависит от окна: его можно закрыть. С автопилотом ([jarvis_code/README.md](jarvis_code/README.md)) очередь вообще работает без человека: переживает перезагрузку, обрыв интернета и конец лимитов.
-- **JARVIS Network.** Несколько компьютеров могут делать задачи одного проекта вместе. Коллега подключается по приглашению одной строкой, и у него при этом появляется свой JARVIS Code.
+### How it works
 
-Подробно: [jarvis_code/README.md](jarvis_code/README.md) — устройство и команды, [docs/RFC-JARVIS-Code.md](docs/RFC-JARVIS-Code.md) — замысел и решения.
+```text
+you ──► chat window (OpenCode, agent "jarvis")
+          │ request
+          ▼
+       planner ──► small tasks, each with an acceptance test
+          │
+          ▼
+       executors (free models), each in its own copy of the code
+          │
+          ▼
+       checks: tests, task boundaries, secrets, a second opinion
+          │
+          ▼
+       accepted ──► integration branch ──► "accept" ──► main branch
+```
 
-## Для разработчиков
+- **The program decides what is done, not a model.** A task is accepted only if its tests really passed and it stayed within its files.
+- **Mistakes become checks.** A repeated executor mistake turns into a new check or rule; this is how JARVIS Code improves itself. More than half of the commits in this repository (`jc: принято …`) were written by free models and accepted by its own checks.
+- **The work runs in the background** and survives closing the window.
 
-- Код — пакет `jarvis_code`. Он использует только стандартную библиотеку Python 3.13.
-- Окружение живёт отдельно от кода и задаётся переменной `JC_HOME`: OpenCode, профиль с базой задач и журналами, ключи. После установки это `C:\JARVIS\worker`.
-- Тесты: `python -m pytest jarvis_code/tests tests/acceptance -q -n 8`. Красные тесты в `tests/acceptance` — приёмочные тесты задач, которые ещё не сделаны.
-- JARVIS Code разрабатывает сам себя: большинство коммитов `jc: принято …` сделали бесплатные модели и приняли его же проверки.
+### Free models and limits
 
-Вопросы и предложения — в [Issues](https://github.com/librevlad/jarvis-code/issues).
+JARVIS Code uses the free models of [OpenCode Zen](https://opencode.ai/zen), such as Big Pickle and DeepSeek Flash, and switches to the next model when one is unavailable.
 
-## Лицензия
+- Free models have a **daily limit**. "Free usage limit reached" means it is used up for today. Tasks are not lost; they wait. When the limit is back, write *continue the work*.
+- **Privacy:** your code and requests go to the model providers, and free models may keep requests. Do not give JARVIS Code passwords, keys or code that must stay private. See the terms on the OpenCode Zen site.
 
-[MIT](LICENSE): код можно свободно использовать, менять и распространять, в том числе в коммерческих проектах, — с сохранением уведомления об авторских правах. Гарантий нет.
+### JARVIS Network: several computers, one queue
+
+Other computers can take tasks of your projects with their own free models. Every computer that joins also gets **its own full JARVIS Code** for its owner's projects.
+
+- **Master** — the computer that leads: it keeps the queue, hands out tasks and accepts the results. Its checks run there.
+- **Worker** — a computer that joined by invitation. It gets only the files a task needs, runs the executor with its own OpenCode Zen account, and sends back a patch.
+
+Computers talk through [Tailscale](https://tailscale.com). A master is set up by hand today: the autopilot keeps its network service running (see [jarvis_code/README.md](jarvis_code/README.md)). Joining is one line.
+
+**1. Invite a computer** (on the master):
+
+```powershell
+# a computer in your own Tailscale network
+jarvis-code network invite "Home PC" --owner family --projects my-app
+
+# a colleague outside your Tailscale network: first, in the Tailscale admin console,
+# Machines -> this computer -> Share -> copy the link
+jarvis-code network invite "Alex" --owner colleague --projects my-app --share https://login.tailscale.com/admin/invite/...
+```
+
+This creates two files in `<JC_HOME>\agent-data\jarvis-code\network\invites\`. The `.cmd` file is the installer: double-click it. The `.txt` file holds the same invitation as one PowerShell line, short enough for one chat message. You can also ask in the chat window: *invite Alex's computer to the network for my-app*.
+
+**2. Join** (on the other computer): paste the line into PowerShell, or double-click the `.cmd`. It installs JARVIS Code if needed and signs in to Tailscale. If the master is outside your Tailscale network, it opens the share link to accept. It then asks once: *take part in the network?*
+
+- Already have JARVIS Code? Use the same line: your projects stay, the network is added.
+- Invited to several networks? Accept each invitation. The first network you joined is asked for tasks first.
+
+**3. Manage** (on the master):
+
+```powershell
+jarvis-code network status          # who is online, their models, CPU and RAM
+jarvis-code network revoke alex     # the key stops working at once
+```
+
+**Rules on a worker:**
+
+- **Its owner comes first.** While a project of its own is running, the computer takes no network tasks.
+- **Pause in one click:** the "JARVIS — пауза или работа" (pause or work) desktop shortcut.
+- **Separate tools:** executors of network tasks run below normal priority and get no tools of the local JARVIS Code.
+- **Nothing private is shared.** The master sends only the project files a task needs: no memory, keys or other projects. The worker's own projects never leave it.
+
+### Documentation
+
+- [jarvis_code/README.md](jarvis_code/README.md) — how it works, the autopilot, the control loop and the network, in Russian.
+- [docs/RFC-JARVIS-Code.md](docs/RFC-JARVIS-Code.md) — the design and decisions, in Russian.
+
+### Development
+
+The code is the `jarvis_code` package; it needs only the Python 3.13 standard library. Its working environment (OpenCode, the task database, journals, keys) lives apart from the code, in the folder set by `JC_HOME`.
+
+```powershell
+python -m pytest jarvis_code/tests tests/acceptance -q -n 8
+```
+
+Red tests in `tests/acceptance` are acceptance tests of tasks that are not done yet. Issues and pull requests are welcome.
+
+### License
+
+[MIT](LICENSE)

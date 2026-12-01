@@ -352,3 +352,15 @@ def test_an_install_without_a_master_builds_its_config_from_the_repository(env, 
         copy = tmp_path / script.name
         copy.write_text(script.read_text(encoding="utf-8"), encoding="utf-8-sig")
         assert ps_parse_errors(copy) == "0", script.name
+
+
+def test_a_second_invitation_adds_a_network_and_a_repeated_one_replaces_its_entry(env, monkeypatch, tmp_path):
+    """One computer in several networks: the first invitation's master is asked first; a second network is added
+    after it; the same master inviting again (a new key) replaces its old entry instead of doubling it."""
+    monkeypatch.setattr(conf, "HOME", str(tmp_path))
+    worker.join({"master": "http://100.1.1.1:18400", "token": "t1", "worker": "home", "name": "Домашний ПК"})
+    worker.join({"master": "http://100.2.2.2:18400", "token": "t2", "worker": "pk-kollegi", "name": "Домашний ПК"})
+    worker.join({"master": "http://100.1.1.1:18400", "token": "t3", "worker": "home-2", "name": "Домашний ПК"})
+    masters = worker.settings()["masters"]
+    assert [m["url"] for m in masters] == ["http://100.2.2.2:18400", "http://100.1.1.1:18400"]
+    assert masters[1]["token"] == "t3" and masters[0]["token"] == "t2"

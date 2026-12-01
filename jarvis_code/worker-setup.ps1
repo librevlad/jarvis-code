@@ -214,8 +214,9 @@ if ($standalone) {
 if ($LASTEXITCODE -ne 0) { throw 'Настройка OpenCode не собралась.' }
 if (-not $standalone) {
     Remove-Item "$root\opencode-master.json"
-    $cfg = @{ name = $inv.name; masters = @(@{ url = $inv.master; token = $inv.token; worker = $inv.worker }) }
-    Write-NoBom "$root\worker.json" ($cfg | ConvertTo-Json -Depth 5)
+    # this master goes after the ones this computer already serves (worker.join): one computer, several networks
+    & "$root\jc-python.cmd" -m jarvis_code.worker join | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Приглашение не записалось.' }
 }
 # the real account from Windows itself: in an SSH session USERDOMAIN is WORKGROUP, a name that maps to nothing
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name

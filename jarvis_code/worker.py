@@ -238,6 +238,23 @@ def write_config(base: dict) -> str:
     return home("opencode-jarvis-code.json")
 
 
+def join(inv: dict) -> dict:
+    """An invitation accepted on this computer: its master goes into worker.json after the masters this computer
+    already serves — they keep their order, and the first ones are asked for tasks first; the same master again
+    (a repeated or renewed invitation) replaces its old entry. One computer can so serve several networks."""
+    try:
+        cfg = settings()
+    except (OSError, ValueError):
+        cfg = {}
+    masters = [m for m in cfg.get("masters") or [] if m.get("url") != inv["master"]]
+    masters.append({"url": inv["master"], "token": inv["token"], "worker": inv["worker"]})
+    cfg.update(name=inv.get("name") or cfg.get("name") or "", masters=masters)
+    with open(home("worker.json") + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=1)
+    os.replace(home("worker.json") + ".tmp", home("worker.json"))
+    return cfg
+
+
 def lease_env(model: str) -> dict:
     """The environment of an executor of the master's task: the network's config when there is one."""
     e = runner.env(model)
@@ -354,6 +371,10 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["join"]:       # the installer: the invitation in JARVIS_INVITE (base64 of JSON)
+        import base64
+        join(json.loads(base64.b64decode(os.environ["JARVIS_INVITE"]).decode("utf-8")))
+        sys.exit(0)
     if sys.argv[1:2] == ["config"]:     # the installer: python -m jarvis_code.worker config <file> | --standalone
         if sys.argv[2] == "--standalone":
             print(write_config(standalone_base()))
