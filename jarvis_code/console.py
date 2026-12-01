@@ -9,10 +9,12 @@ and the phone through the vault sync:
 - «Состояние JARVIS Code.md» — written by the autopilot: the time, the control loop, the runs and slots, every task
   (state, last executor and outcome), the models (what answered and what hit a limit in the last two hours), the
   workers. Rewritten when something changed, and at least once an hour, so its time shows the system is alive.
-- «Пульт JARVIS Code.md» — its properties are read on every tick: `pause` (да/нет: every project of JARVIS Code
-  stops after its current attempt, or goes on), `slots` (tasks done at once on this computer, 1–6), `first` (task
-  keys to take first, in this order). `pause` and `first` are applied when they change, so `jarvis-code pause` from
-  the command line is not undone by the note. Nothing else can be changed from there.
+- «Пульт JARVIS Code.md» — read on every tick: lines `pause: да|нет` (every project of JARVIS Code stops after its
+  current attempt, or goes on), `slots: N` (tasks done at once on this computer, 1–6), `first: [keys]` (tasks to
+  take first, in this order). Plain lines of the text, not properties of the header: memory_write keeps a note's
+  header when ChatGPT rewrites it, and appending a line is allowed to it everywhere — the last line with a key wins.
+  `pause` and `first` are applied when they change, so `jarvis-code pause` from the command line is not undone by
+  the note. Nothing else can be changed from there.
 """
 from __future__ import annotations
 
@@ -20,20 +22,21 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 
 from . import conf, context, db
 
 STATE_NOTE = "Состояние JARVIS Code.md"
 CONTROL_NOTE = "Пульт JARVIS Code.md"
 MAX_SLOTS = 6
-CONTROL_TEMPLATE = """---
+CONTROL_TEMPLATE = """# Пульт JARVIS Code
+
 pause: нет
 slots: 3
 first: []
----
-# Пульт JARVIS Code
 
-Меняйте свойства выше: ChatGPT — через `memory_write`, владелец — в Obsidian или в панели JARVIS. JARVIS Code
+Меняйте строки выше: владелец — в Obsidian или в панели JARVIS, ChatGPT — через `memory_write` (переписать
+заметку или просто дописать в конец строку, например `pause: да`: действует последняя строка с ключом). JARVIS Code
 читает их при каждом заходе автопилота (раз в 10 минут, пока ноутбук включён).
 
 - `pause` — `да`: все проекты JARVIS Code останавливаются после текущей попытки; `нет`: работа продолжается.
@@ -61,16 +64,16 @@ def _yes(value) -> bool:
 
 
 def read_control(path: str) -> dict:
-    from .orders import parse
     if not os.path.exists(path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(CONTROL_TEMPLATE)
-    with open(path, "rb") as f:
-        props = parse(f.read())[3]
-    first = props.get("first") or []
-    if isinstance(first, str):
-        first = [k.strip() for k in first.strip("[]").split(",")]
+    with open(path, encoding="utf-8") as f:
+        text = f.read().replace("\r\n", "\n")
+    props = {}
+    for m in re.finditer(r"^[ \t]*(pause|slots|first)[ \t]*:[ \t]*(.*?)[ \t]*$", text, re.M):
+        props[m.group(1)] = m.group(2)                       # the last line with a key wins: appending works
+    first = [k.strip().strip("`'\"") for k in str(props.get("first") or "").strip().strip("[]").split(",")]
     try:
         slots = max(1, min(MAX_SLOTS, int(str(props.get("slots") or 1).strip())))
     except ValueError:

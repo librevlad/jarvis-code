@@ -151,3 +151,7 @@ def test_the_console_shows_the_state_and_takes_pause_and_priorities(env, monkeyp
     con.execute("update project set paused=0")                     # `jarvis-code resume` from the command line
     console.tick({"demo": {}}, log=lambda *_: None, con=con)
     assert db.project(con, "demo")["paused"] == 0                  # the unchanged note does not pause it again
+    with open(note / console.CONTROL_NOTE, "a", encoding="utf-8") as f:   # ChatGPT appends: the last line wins
+        f.write("\nfirst: [add]\nslots: 2\n")
+    assert console.tick({"demo": {}}, log=lambda *_: None, con=con)["slots"] == 2
+    assert {t["key"]: t["prio"] for t in db.tasks(con, db.project(con, "demo")["id"])} == {"add": 1, "b": 0}
