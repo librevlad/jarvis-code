@@ -247,6 +247,32 @@ def pending_tests(con, prow, current_key: str) -> list:
     return [p for p in pending if p not in own]
 
 
+def prework_green(cfg: dict, accept: list, wt: str, e: dict | None = None) -> bool:
+    """Whether the acceptance tests are fully green before the work starts (RFC П2).
+
+    Runs the task's acceptance files through `gates.acceptance_outcomes` with the project's Python, the worktree
+    as cwd, the given environment and the test timeout. True only on rc=0, no collection errors, test results for
+    every accept file (paths compared after `gates.norm`) and `passed` for every result: a skipped, failed,
+    errored or unknown outcome, an empty or partial report and a timeout (rc None) are not green. The tail text
+    is never read: only the structured report counts. No explicit pytest interpreter or no accept files: False,
+    and no tests run (a bare `pytest` or a non-pytest command is not ours to judge here).
+    """
+    python = gates.python_of(cfg)
+    if not python or not accept:
+        return False
+    timeout = int((cfg.get("timeouts") or {}).get("test", 900))
+    res = gates.acceptance_outcomes(python, list(accept), wt, timeout, env=e)
+    if res.get("rc") != 0 or res.get("collection_errors"):
+        return False
+    seen = set()
+    for t in res.get("tests") or []:
+        if t.get("outcome") != "passed":
+            return False
+        if t.get("file"):
+            seen.add(gates.norm(t["file"]))
+    return all(gates.norm(f) in seen for f in accept)
+
+
 def _finish(con, aid: int, outcome: str, signature: str = "", gates_info: dict | None = None, feedback: str = "",
             report: str = "", tokens: int = 0, secs: float = 0.0) -> None:
     con.execute("update attempt set finished=?, outcome=?, signature=?, gates=?, feedback=?, report=?, tokens=?, secs=? "

@@ -928,6 +928,67 @@ def test_g2_keeps_non_pytest_behavior(tmp_path):
     assert problems == [] and "done" in tail                           # a non-pytest command is unchanged
 
 
+def test_prework_green_runs_real_pytest_with_the_given_env(tmp_path):
+    good = _write_accept(tmp_path, "tests/acceptance/a.py",
+                         "import os\n"
+                         "def test_ok():\n    assert os.environ.get('JC_PREWORK_PROBE') == 'yes'\n")
+    bad = _write_accept(tmp_path, "tests/acceptance/b.py", "def test_bad():\n    assert False\n")
+    cfg = {"test": f'"{sys.executable}" -m pytest tests/acceptance -q -p no:cacheprovider',
+           "timeouts": {"test": 60}}
+    e = dict(os.environ, JC_PREWORK_PROBE="yes")
+    assert orchestrator.prework_green(cfg, [good], str(tmp_path), e=e) is True
+    assert orchestrator.prework_green(cfg, [good, bad], str(tmp_path), e=e) is False
+    assert not list((tmp_path / ".jc").glob("acceptance-*.xml"))       # the JUnit report is cleaned up
+
+
+def test_prework_green_short_circuits_without_an_explicit_python_or_files(tmp_path, monkeypatch):
+    _write_accept(tmp_path, "tests/acceptance/a.py", "def test_ok():\n    assert True\n")
+    calls = []
+    monkeypatch.setattr(gates, "acceptance_outcomes", lambda *a, **k: calls.append(a) or {})
+    cfg = {"test": f'"{sys.executable}" -m pytest tests/acceptance -q', "timeouts": {"test": 60}}
+    assert orchestrator.prework_green(dict(cfg, test="pytest -q"), ["tests/acceptance/a.py"],
+                                      str(tmp_path)) is False
+    assert orchestrator.prework_green(dict(cfg, test="echo done"), ["tests/acceptance/a.py"],
+                                      str(tmp_path)) is False
+    assert orchestrator.prework_green(cfg, [], str(tmp_path)) is False
+    assert calls == []
+
+
+def test_prework_green_needs_a_complete_all_passed_report(tmp_path, monkeypatch):
+    a, b = "tests/acceptance/a.py", "tests/acceptance/b.py"
+    cfg = {"test": f'"{sys.executable}" -m pytest', "timeouts": {"test": 60}}
+
+    def ok(rel):
+        return {"name": "test_ok", "outcome": "passed", "file": rel, "message": ""}
+
+    def report(**kw):
+        base = {"rc": 0, "tail": "", "collection_errors": [], "tests": [ok(a), ok(b)]}
+        base.update(kw)
+        return base
+
+    current = {}
+    monkeypatch.setattr(gates, "acceptance_outcomes", lambda *args, **kwargs: current)
+    for case in [
+        report(rc=1), report(rc=2), report(rc=5), report(rc=None),                 # red or timed out
+        report(collection_errors=[{"file": b, "message": "collection failure"}]),
+        report(tests=[]), report(tests=[ok(a)]),                                  # empty or partial report
+        report(tests=[ok(a), dict(ok(b), outcome="failed")]),
+        report(tests=[ok(a), dict(ok(b), outcome="skipped")]),
+        report(tests=[ok(a), dict(ok(b), outcome="error")]),
+        report(tests=[ok(a), dict(ok(b), outcome="xfailed")]),
+        report(tests=[ok(a), dict(ok(b), outcome="unknown")]),                    # only 'passed' is green
+    ]:
+        current.clear()
+        current.update(case)
+        assert orchestrator.prework_green(cfg, [a, b], str(tmp_path)) is False, case
+    current.clear()
+    current.update(report())
+    assert orchestrator.prework_green(cfg, [a, b], str(tmp_path)) is True
+    current.clear()                                                              # separators are normalized
+    current.update(report(tests=[ok("tests\\acceptance\\a.py"), ok("tests/acceptance/b.py")]))
+    assert orchestrator.prework_green(cfg, [a, b], str(tmp_path)) is True
+
+
 def test_normalize_eol_gives_each_file_its_own_endings(tmp_path):
     repo = str(tmp_path / "r")
     os.makedirs(repo)
