@@ -555,6 +555,25 @@ def approve(con, prow, draft_id: str | None = None) -> dict:
 
 
 # ---- re-planning a stuck task -----------------------------------------------------------------------------------
+def inherit_execution_settings(plan: dict, task: dict) -> None:
+    """Parts take the parent's execution contract, whatever the model put into its answer.
+
+    Settings of a part are not a planning decision: the owner's task keeps its brains, attempt budget,
+    per-model budget and dependency permission. They are copied before validate, red_check and import, so
+    missing, conflicting or malformed values from the model can neither fail nor pass the plan. An empty
+    parent `models` stays empty: the project's own model list is then inherited through `effective`."""
+    parts = plan.get("tasks")
+    if not isinstance(parts, list):
+        return
+    settings = {"models": conf.resolve_models(task.get("models") or []),
+                "budget": task.get("budget"),
+                "per_model": task.get("per_model"),
+                "allow_deps": bool(task.get("allow_deps"))}
+    for t in parts:
+        if isinstance(t, dict):
+            t.update(settings)
+
+
 SPLIT = """# Задача не далась исполнителям
 Ключ: {key}. Цель: {goal}
 Файлы задачи: {files}
@@ -676,6 +695,8 @@ def split(con, prow, task: dict, cfg: dict, asker=None, red_check=None, log=prin
                 log(f"перепланирование: {model} не ответил: {str(ex)[:200]}")
                 break
             plan, err = extract_json(answer)
+            if plan is not None:
+                inherit_execution_settings(plan, task)   # before the checks and the import
             problems = [err] if err else check(plan)
             if not problems:
                 for t in plan["tasks"]:

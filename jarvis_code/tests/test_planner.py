@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+from copy import deepcopy
 
 import pytest
 
@@ -562,3 +563,85 @@ def test_split_rejects_an_unknown_kind_named_by_a_part(env):
         planner.split(con, p, parent, cfg_of(p), asker=asker, red_check=lambda *a: [], log=lambda *_: None)
     assert any("неизвестный тип задачи" in call[2] for call in asker.calls[1:])   # the problem went back to the model
     assert {r["key"]: r["state"] for r in db.tasks(con, p["id"])} == {"strict": "ready"}
+
+
+SETTING_FIELDS = ("models", "budget", "per_model", "allow_deps")
+
+
+def _import_settings(con, p, key, **fields):
+    accept = "tests/acceptance/test_" + key + ".py"
+    project.import_plan(con, p, {"acceptance_files": {accept: "def test_original():\n    assert False\n"},
+                                 "tasks": [{"key": key, "title": key, "goal": "Owner goal", "files": ["calc.py"],
+                                            "accept": [accept], **fields}]})
+    return orchestrator.task_dict(next(r for r in db.tasks(con, p["id"]) if r["key"] == key))
+
+
+def _split_with_settings(con, p, parent, cfg, supplied):
+    """Split the parent into two parts carrying the model's (wrong) execution settings; red_check records a copy."""
+    own = "tests/acceptance/test_" + parent["key"].replace("-", "_") + "_part.py"
+    parts = [dict({"key": parent["key"] + "-1", "title": "Part", "goal": "Part", "files": ["calc.py"],
+                   "accept": [own]}, **supplied),
+             dict({"key": parent["key"] + "-2", "title": "Finish", "goal": "Finish", "files": ["calc.py"],
+                   "accept": parent["accept"], "depends": [parent["key"] + "-1"]}, **supplied)]
+    seen = []
+
+    def red_check(plan, wt, checked_cfg):
+        seen.append(deepcopy(plan))
+        return []
+
+    asker = Asker([plan_text(parts, {own: "def test_part():\n    assert False\n"})])
+    planner.split(con, p, parent, cfg, asker=asker, red_check=red_check, log=lambda *_: None)
+    children = [orchestrator.task_dict(r) for r in db.tasks(con, p["id"]) if r["parent"] == parent["key"]]
+    return children, seen
+
+
+def _assert_parent_contract(parent, children, seen):
+    assert len(children) == 2 and seen, "the normalized plan must reach red_check"
+    for checked in seen:
+        for child in checked["tasks"]:
+            for field in SETTING_FIELDS:
+                assert child.get(field) == parent[field], ("red_check", field, child.get(field), parent[field])
+    for child in children:
+        for field in SETTING_FIELDS:
+            assert child[field] == parent[field], ("stored", field, child[field], parent[field])
+
+
+def test_split_conflicting_execution_settings_are_replaced_by_the_parent_contract(env):
+    con, p = env
+    cfg = cfg_of(p)
+    for case, (parent_deps, model_deps) in enumerate(((True, False), (False, True))):
+        parent = _import_settings(con, p, "conflict" + str(case), models=["owner/model"], budget=3, per_model=2,
+                                  allow_deps=parent_deps)
+        children, seen = _split_with_settings(con, p, parent, cfg, {
+            "models": ["other/model"], "budget": 9, "per_model": 8, "allow_deps": model_deps})
+        assert [c["key"] for c in children] == ["conflict" + str(case) + "-1", "conflict" + str(case) + "-2"]
+        _assert_parent_contract(parent, children, seen)
+
+
+def test_split_missing_execution_settings_are_taken_from_the_parent(env):
+    con, p = env
+    parent = _import_settings(con, p, "missing", models=["owner/model"], budget=4, per_model=2, allow_deps=True)
+    children, seen = _split_with_settings(con, p, parent, cfg_of(p), {})
+    _assert_parent_contract(parent, children, seen)
+
+
+def test_split_malformed_execution_settings_are_ignored_not_rejected(env):
+    con, p = env
+    parent = _import_settings(con, p, "malformed", models=["owner/model"], budget=5, per_model=2, allow_deps=False)
+    children, seen = _split_with_settings(con, p, parent, cfg_of(p), {
+        "models": 42, "budget": "invalid", "per_model": {}, "allow_deps": "not-a-bool"})
+    _assert_parent_contract(parent, children, seen)
+
+
+def test_split_keeps_an_empty_parent_models_list_and_project_model_inheritance(env):
+    con, p = env
+    cfg = cfg_of(p)
+    parent = _import_settings(con, p, "nomodels", models=[], budget=6, per_model=3, allow_deps=False)
+    assert parent["models"] == []
+    children, seen = _split_with_settings(con, p, parent, cfg, {
+        "models": ["unwanted/model"], "budget": 1, "per_model": 1, "allow_deps": True})
+    _assert_parent_contract(parent, children, seen)
+    for child in children:
+        assert child["models"] == []
+        assert orchestrator.effective(cfg, child)["models"] == orchestrator.effective(cfg, parent)["models"]
+        assert orchestrator.effective(cfg, child)["models"] == conf.resolve_models(cfg["models"])
