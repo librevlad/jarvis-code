@@ -33,43 +33,97 @@ INTEG_WAIT = 120
 
 
 @contextlib.contextmanager
-def integ_lock(name: str, wait: int | None = None):
-    """A short lock on the working copy of the integration branch (<LOCK_DIR>/<project>.integ.lock): several runs
-    of one project (JARVIS Network slots), the planner and approve touch it — reset, clean, merge, revert, commit.
-    Held only for those operations, never while a model works. A live holder — wait up to 120 s, then Locked; the
-    lock of a dead process is taken over."""
+def _lock_guard(path, deadline, name):
+    """Serialize lock-file inspection and mutation using an OS-released guard."""
+    # Keep this file permanently: unlinking an OS-locked inode can split the guard.
+    fd = os.open(path + ".guard", os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+            def acquire():
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            def release():
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            def acquire():
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            def release():
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        while True:
+            try:
+                acquire()
+                acquired = True
+                break
+            except OSError:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise Locked(f"ветку интеграции {name}: истекло время ожидания служебного замка")
+                time.sleep(min(0.05, left))
+        yield
+    finally:
+        try:
+            if acquired:
+                release()
+        finally:
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def integration_lock(name: str, timeout: float = 120):
     from . import procs
     os.makedirs(conf.LOCK_DIR, exist_ok=True)
     path = os.path.join(conf.LOCK_DIR, f"{name}.integ.lock")
-    end = time.monotonic() + (INTEG_WAIT if wait is None else wait)
+    owner = os.getpid()
+    deadline = time.monotonic() + timeout
     while True:
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, str(os.getpid()).encode())
-            os.close(fd)
-            break
-        except FileExistsError:
+        with _lock_guard(path, deadline, name):
             try:
-                with open(path, encoding="utf-8") as f:
-                    pid = int(f.read().strip() or 0)
-            except (OSError, ValueError):
-                pid = 0
-            if not pid or not procs.pid_alive(pid):
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                pid = None
                 try:
-                    os.remove(path)                       # its holder is dead
-                except OSError:
+                    with open(path, encoding="utf-8") as f:
+                        pid = int(f.read().strip())
+                    if pid > 0 and pid != owner and not procs.pid_alive(pid):
+                        os.remove(path)
+                        continue
+                except (OSError, ValueError):
                     pass
-                continue
-            if time.monotonic() >= end:
-                raise Locked(f"ветку интеграции {name} держит процесс {pid}")
-            time.sleep(0.5)
+            else:
+                try:
+                    try:
+                        os.write(fd, str(owner).encode())
+                        identity = os.fstat(fd)
+                    finally:
+                        os.close(fd)
+                except BaseException:
+                    os.remove(path)
+                    raise
+                break
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise Locked(f"ветку интеграции {name} держит процесс {pid or 'неизвестный'}: истекло время ожидания")
+        time.sleep(min(0.5, left))
     try:
         yield path
     finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+        with _lock_guard(path, time.monotonic() + INTEG_WAIT, name):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    current = os.fstat(f.fileno())
+                    ours = f.read().strip() == str(owner)
+                if ours and (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
+                    os.remove(path)
+            except FileNotFoundError:
+                pass
+
+
+def integ_lock(name: str, wait: int | None = None):
+    return integration_lock(name, INTEG_WAIT if wait is None else wait)
 
 
 OWN = [x for i, x in enumerate(IDENT) if "core.autocrlf" not in x and not (x == "-c" and "core.autocrlf" in IDENT[i + 1])]
