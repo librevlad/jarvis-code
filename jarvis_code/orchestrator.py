@@ -333,6 +333,15 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
         integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"],
                                           project.wt_root(prow["name"]))
         base = gitops.new_worktree(prow["path"], prow["integration"], wt, branch)
+    # П2: приёмочные тесты, которые уже проходят на текущей интеграции, ничего не проверяют. Проверяем только
+    # до первой засчитываемой попытки: quota и interrupted в счёт не идут, rejected идёт.
+    if (not task.get("allow_green") and not any(a["outcome"] not in NOT_BUDGET for a in hist)
+            and prework_green(cfg, task["accept"], wt, e)):
+        why = "приёмочные тесты проходят ещё до работы: проверять нечего"
+        gitops.remove_worktree(prow["path"], wt)
+        db.set_state(con, t["id"], "needs_owner", why)
+        log(f"{task['key']}: {why}")
+        return "stuck"
     worker = getattr(executor, "worker", "")              # a JARVIS Network device, or '' for this computer
     cur = con.execute("insert into attempt(task_id, n, model, branch, worktree, base_commit, started, pid, worker) "
                       "values (?,?,?,?,?,?,?,?,?)", (t["id"], n, model, branch, wt, base, conf.now(), os.getpid(), worker))

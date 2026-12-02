@@ -1,4 +1,5 @@
 """JARVIS Code without OpenCode: a fake executor writes files, the real git, gates and SQLite do the rest."""
+import json
 import os
 import re
 import sqlite3
@@ -987,6 +988,185 @@ def test_prework_green_needs_a_complete_all_passed_report(tmp_path, monkeypatch)
     current.clear()                                                              # separators are normalized
     current.update(report(tests=[ok("tests\\acceptance\\a.py"), ok("tests/acceptance/b.py")]))
     assert orchestrator.prework_green(cfg, [a, b], str(tmp_path)) is True
+
+
+EXACT_GREEN_WHY = "приёмочные тесты проходят ещё до работы: проверять нечего"
+
+
+def _green_report(files):
+    return {"tests": [{"name": "test_ok", "outcome": "passed", "file": f, "message": ""} for f in files],
+            "rc": 0, "tail": "", "collection_errors": []}
+
+
+def _attempt_cfg(p):
+    cfg = conf.load_project_config(p["path"], p["name"])
+    cfg["test"] = f'"{sys.executable}" -m pytest tests/acceptance -q -p no:cacheprovider'
+    cfg["review"] = "off"
+    return cfg
+
+
+class Prep:
+    """A stand-in brain preparer: it must never be called for a task stopped before the work."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, model, e, con):
+        self.calls.append(model)
+        return {"ok": True, "wake": 0.0, "error": ""}
+
+
+def _finished_attempt(con, task_id, n, outcome):
+    cur = con.execute("insert into attempt(task_id, n, model, branch, worktree, base_commit, started) "
+                      "values (?,?,?,?,?,?,?)", (task_id, n, "m1", f"jc/x-{n}", f"wt-{n}", "deadbeef", conf.now()))
+    con.execute("update attempt set finished=?, outcome=? where id=?", (conf.now(), outcome, cur.lastrowid))
+    return cur.lastrowid
+
+
+def _state_events(con, task_id):
+    return [json.loads(r["data"]) for r in con.execute(
+        "select data from event where task_id=? and kind='state' order by id", (task_id,))]
+
+
+def test_prework_green_stops_the_first_attempt_before_any_work(env, monkeypatch):
+    con, tmp = env
+    rel = "tests/acceptance/test_green.py"
+    task = {"key": "green", "goal": "must change behavior", "files": ["calc.py"], "accept": [rel]}
+    p = make(con, tmp, [task], accept={rel: "def test_green():\n    assert True\n"})
+    monkeypatch.setattr(gates, "acceptance_outcomes",
+                        lambda py, files, cwd, timeout, env=None: _green_report(files))
+    fake, prep, seen = Fake({"calc.py": GOOD_ADD}), Prep(), []
+    row = db.tasks(con, p["id"])[0]
+    stats_before = con.execute("select count(*) from model_stat").fetchone()[0]
+    assert orchestrator.attempt(con, p, _attempt_cfg(p), row, executor=fake, preparer=prep,
+                                log=seen.append) == "stuck"
+    saved = db.task_row(con, row["id"])
+    assert (saved["state"], saved["why"]) == ("needs_owner", EXACT_GREEN_WHY)
+    assert db.attempts(con, row["id"]) == [] and fake.models == [] and prep.calls == []
+    assert con.execute("select count(*) from model_stat").fetchone()[0] == stats_before
+    assert any(e["to"] == "needs_owner" and e["why"] == EXACT_GREEN_WHY for e in _state_events(con, row["id"]))
+    assert any(EXACT_GREEN_WHY in line for line in seen)
+    assert sorted(os.listdir(project.wt_root(p["name"]))) == ["_integration"]
+
+
+def test_prework_green_runs_on_the_code_after_an_accepted_dependency(env):
+    con, tmp = env
+    dep_rel, child_rel = "tests/acceptance/test_dep.py", "tests/acceptance/test_child.py"
+    dep = {"key": "dep", "goal": "feature", "files": ["feature.py"], "accept": [dep_rel]}
+    child = {"key": "child", "goal": "follow", "files": ["child.py"], "accept": [child_rel], "depends": ["dep"]}
+    accept = {
+        dep_rel: "from feature import VALUE\n\n\ndef test_dep():\n    assert VALUE == 1\n",
+        child_rel: "import os\n\n\ndef test_child():\n"
+                   "    here = os.path.dirname(os.path.abspath(__file__))\n"
+                   "    assert os.path.exists(os.path.join(here, '..', '..', 'feature.py'))\n",
+    }
+    p = make(con, tmp, [dep, child], accept=accept)
+    cfg = _attempt_cfg(p)
+    t_dep, t_child = db.tasks(con, p["id"])
+    dep_fake = Fake({"feature.py": "VALUE = 1\n"})
+    assert orchestrator.attempt(con, p, cfg, t_dep, executor=dep_fake, log=lambda *_: None) == "accepted"
+    assert dep_fake.models == ["m1"]
+    # the dependency is in the integration now: the child's test passes before its own work starts
+    fake, prep = Fake({"child.py": "x = 1\n"}), Prep()
+    assert orchestrator.attempt(con, p, cfg, db.task_row(con, t_child["id"]), executor=fake, preparer=prep,
+                                log=lambda *_: None) == "stuck"
+    assert fake.models == [] and prep.calls == [] and db.attempts(con, t_child["id"]) == []
+    assert db.task_row(con, t_child["id"])["why"] == EXACT_GREEN_WHY
+
+
+def test_allow_green_task_is_not_stopped_by_a_green_test(env, monkeypatch):
+    con, tmp = env
+    rel = "tests/acceptance/test_green.py"
+    task = {"key": "green", "goal": "refactor", "files": ["calc.py"], "accept": [rel], "allow_green": True}
+    p = make(con, tmp, [task], accept={rel: "def test_green():\n    assert True\n"})
+    fake, marks = Fake({"calc.py": GOOD_ADD}), []
+    monkeypatch.setattr(gates, "acceptance_outcomes",
+                        lambda py, files, cwd, timeout, env=None: marks.append(bool(fake.models)) or _green_report(files))
+    row = db.tasks(con, p["id"])[0]
+    assert orchestrator.attempt(con, p, _attempt_cfg(p), row, executor=fake, log=lambda *_: None) == "accepted"
+    assert fake.models == ["m1"]
+    assert marks and all(marks)                          # only g2's own check, after the executor ran
+
+
+def test_red_acceptance_test_keeps_the_normal_path(env, monkeypatch):
+    con, tmp = env
+    rel = "tests/acceptance/test_red.py"
+    task = {"key": "red", "goal": "g", "files": ["calc.py"], "accept": [rel]}
+    p = make(con, tmp, [task], accept={rel: "def test_red():\n    assert False\n"})
+    fake, marks = Fake({"calc.py": GOOD_ADD}), []
+
+    def outcomes(py, files, cwd, timeout, env=None):
+        marks.append(bool(fake.models))
+        if not fake.models:                              # the preflight sees the real red test
+            return {"tests": [{"name": "test_red", "outcome": "failed", "file": files[0], "message": "boom"}],
+                    "rc": 1, "tail": "", "collection_errors": []}
+        return _green_report(files)
+
+    monkeypatch.setattr(gates, "acceptance_outcomes", outcomes)
+    monkeypatch.setattr(gates.procs, "run", lambda *a, **k: (0, "ok"))     # only the structured report is judged
+    row = db.tasks(con, p["id"])[0]
+    assert orchestrator.attempt(con, p, _attempt_cfg(p), row, executor=fake, log=lambda *_: None) == "accepted"
+    assert fake.models == ["m1"] and marks[0] is False   # the preflight ran, then the executor got the task
+    assert db.task_row(con, row["id"])["state"] == "accepted"
+
+
+@pytest.mark.parametrize("outcomes", [("quota",), ("interrupted",), ("quota", "interrupted")])
+def test_preflight_again_after_not_budget_attempts(env, monkeypatch, outcomes):
+    con, tmp = env
+    rel = "tests/acceptance/test_green.py"
+    task = {"key": "green", "goal": "g", "files": ["calc.py"], "accept": [rel]}
+    p = make(con, tmp, [task], accept={rel: "def test_green():\n    assert True\n"})
+    row = db.tasks(con, p["id"])[0]
+    for i, outcome in enumerate(outcomes, 1):
+        _finished_attempt(con, row["id"], i, outcome)
+    monkeypatch.setattr(gates, "acceptance_outcomes",
+                        lambda py, files, cwd, timeout, env=None: _green_report(files))
+    fake, prep = Fake({"calc.py": GOOD_ADD}), Prep()
+    assert orchestrator.attempt(con, p, _attempt_cfg(p), row, executor=fake, preparer=prep,
+                                log=lambda *_: None) == "stuck"
+    assert fake.models == [] and prep.calls == []
+    assert len(db.attempts(con, row["id"])) == len(outcomes)      # no new attempt was written
+    assert db.task_row(con, row["id"])["why"] == EXACT_GREEN_WHY
+
+
+def test_no_preflight_after_a_counted_rejected_attempt(env, monkeypatch):
+    con, tmp = env
+    rel = "tests/acceptance/test_green.py"
+    task = {"key": "green", "goal": "g", "files": ["calc.py"], "accept": [rel]}
+    p = make(con, tmp, [task], accept={rel: "def test_green():\n    assert True\n"})
+    row = db.tasks(con, p["id"])[0]
+    rejected = _finished_attempt(con, row["id"], 1, "rejected")
+    fake, marks = Fake({"calc.py": GOOD_ADD}), []
+    monkeypatch.setattr(gates, "acceptance_outcomes",
+                        lambda py, files, cwd, timeout, env=None: marks.append(bool(fake.models)) or _green_report(files))
+    assert orchestrator.attempt(con, p, _attempt_cfg(p), row, executor=fake, log=lambda *_: None) == "accepted"
+    assert fake.models == ["m1"]
+    assert marks and all(marks)                          # no preflight before the executor: the failure counts
+    assert [a["outcome"] for a in db.attempts(con, row["id"])] == ["rejected", "accepted"]
+    assert rejected in [a["id"] for a in db.attempts(con, row["id"])]
+
+
+@pytest.mark.parametrize("kind, report", [
+    ("skipped", {"tests": [{"name": "test_p", "outcome": "skipped", "file": "tests/acceptance/test_case.py",
+                            "message": ""}], "rc": 0, "tail": "", "collection_errors": []}),
+    ("collection", {"tests": [], "rc": 2, "tail": "",
+                    "collection_errors": [{"file": "tests/acceptance/test_case.py", "message": "ImportError"}]}),
+    ("empty", {"tests": [], "rc": 5, "tail": "", "collection_errors": []}),
+    ("timeout", {"tests": [{"name": "test_p", "outcome": "passed", "file": "tests/acceptance/test_case.py",
+                            "message": ""}], "rc": None, "tail": "", "collection_errors": []}),
+])
+def test_not_fully_green_reports_do_not_stop_the_attempt(env, monkeypatch, kind, report):
+    con, tmp = env
+    rel = "tests/acceptance/test_case.py"
+    task = {"key": "case", "goal": "g", "files": ["calc.py"], "accept": [rel]}
+    p = make(con, tmp, [task], accept={rel: "def test_case():\n    assert True\n"})
+    monkeypatch.setattr(gates, "acceptance_outcomes", lambda *a, **k: report)
+    monkeypatch.setattr(gates.procs, "run", lambda *a, **k: (0, "ok"))
+    fake = Fake({"calc.py": GOOD_ADD})
+    row = db.tasks(con, p["id"])[0]
+    orchestrator.attempt(con, p, _attempt_cfg(p), row, executor=fake, log=lambda *_: None)
+    assert fake.models == ["m1"], kind                   # the normal path went on to the executor
+    assert db.task_row(con, row["id"])["why"] != EXACT_GREEN_WHY, kind
 
 
 def test_normalize_eol_gives_each_file_its_own_endings(tmp_path):
