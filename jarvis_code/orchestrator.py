@@ -329,7 +329,7 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
         return "stuck"
     branch = f"jc/{task['key']}-{n}"
     wt = os.path.join(project.wt_root(prow["name"]), f"{task['key']}-{n}")
-    with gitops.integ_lock(prow["name"], wait=1800):      # other slots may be merging right now
+    with gitops.integ_lock(prow["name"]):      # bounded wait for another slot
         integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"],
                                           project.wt_root(prow["name"]))
         base = gitops.new_worktree(prow["path"], prow["integration"], wt, branch)
@@ -458,7 +458,7 @@ def attempt(con, prow, cfg: dict, t, executor=None, e: dict | None = None, log=p
 
     p_after, tail_after = [], ""
     # merge, the check after it and the revert are one step for the other slots (JARVIS Network)
-    with gitops.integ_lock(prow["name"], wait=1800):
+    with gitops.integ_lock(prow["name"]):
         integ_before = gitops.head(integ)
         ok, merged = gitops.merge(integ, branch, f"jc: принято {task['key']} (попытка {n}, {model})")
         if ok and integ_before != base:
@@ -582,7 +582,7 @@ def promote(con, prow, cfg: dict, log=print, check=smoke) -> str:
 
     Rollback: the new code of JARVIS Code that does not start (check) puts the base back where it was, reverts the
     promoted task merges on the integration branch and gives those tasks to the review with the reason."""
-    with gitops.integ_lock(prow["name"], wait=1800):     # slots promote one after another
+    with gitops.integ_lock(prow["name"]):     # slots promote one after another
         prev = gitops.head(prow["path"])
         try:
             integ = gitops.ensure_integration(prow["path"], prow["base"], prow["integration"],
