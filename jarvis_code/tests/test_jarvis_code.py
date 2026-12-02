@@ -2,6 +2,7 @@
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -388,6 +389,79 @@ def test_review_parse_and_candidates():
     assert review.candidates(["swarm/smart", "opencode/a", "opencode/big-pickle"], "opencode/big-pickle") == \
         ["swarm/smart", "opencode/a"]
     assert review.candidates(["swarm/smart", "opencode/a"], "swarm/fast") == ["opencode/a", "swarm/smart"]
+    assert review.candidates(["swarm/smart", "opencode/a", "codex"], "swarm/smart") == ["opencode/a", "codex"]
+    assert review.candidates(["codex", "swarm/smart", "opencode/a"], "opencode/big-pickle") == \
+        ["swarm/smart", "opencode/a", "codex"]
+
+
+def test_codex_is_last_reserve_and_not_used_after_a_successful_review(env):
+    con, tmp = env
+    make(con, tmp, [ADD])
+    asked = []
+
+    def asker(model, *a):
+        asked.append(model)
+        return ACCEPT_VERDICT
+
+    cfg = __import__("json").load(open(os.path.join(tmp / "demo", conf.PROJECT_FILE), encoding="utf-8"))
+    cfg["reviewers"] = ["r1/x", "codex"]
+    with open(os.path.join(tmp / "demo", conf.PROJECT_FILE), "w", encoding="utf-8") as f:
+        __import__("json").dump(cfg, f)
+
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_ADD}), log=lambda *_: None, reviewer=asker)
+    assert asked == ["r1/x"] and states(con)["add"] == "accepted"
+
+
+def test_explicit_reviewers_without_codex_do_not_add_it(env):
+    con, tmp = env
+    make(con, tmp, [ADD])
+    asked = []
+
+    def asker(model, *a):
+        asked.append(model)
+        raise RuntimeError("429")
+
+    cfg = __import__("json").load(open(os.path.join(tmp / "demo", conf.PROJECT_FILE), encoding="utf-8"))
+    cfg["reviewers"] = ["r1/x", "r2/y"]
+    with open(os.path.join(tmp / "demo", conf.PROJECT_FILE), "w", encoding="utf-8") as f:
+        __import__("json").dump(cfg, f)
+
+    orchestrator.run(con, "demo", executor=Fake({"calc.py": GOOD_ADD}), log=lambda *_: None, reviewer=asker)
+    assert asked == ["r1/x", "r2/y"] and "codex" not in asked
+
+
+def test_codex_runner_passes_read_only_profile_arguments_to_a_fake_process(tmp_path, monkeypatch):
+    from jarvis_code import procs
+    profile = tmp_path / "profile"
+    monkeypatch.setattr(conf, "PROFILE", str(profile))
+    monkeypatch.setattr(review.shutil, "which", lambda name: str(tmp_path / "codex.cmd"))
+    (tmp_path / "codex.cmd").write_text("", encoding="utf-8")
+    commands = []
+
+    class FakeProc:
+        pid = 123
+        returncode = 0
+
+        def wait(self, timeout):
+            assert timeout == 42
+            out = re.search(r'-o "([^"]+)"', commands[-1][0]).group(1)
+            with open(out, "w", encoding="utf-8") as f:
+                f.write(ACCEPT_VERDICT)
+
+    def popen(command, **kwargs):
+        commands.append((command, kwargs))
+        return FakeProc()
+
+    monkeypatch.setattr(review.procs, "popen", popen)
+    monkeypatch.setattr(review.procs, "kill_tree", lambda pid: (_ for _ in ()).throw(AssertionError("kill_tree")))
+    assert review.ask_codex("inspect", str(tmp_path / "worktree"), 42) == ACCEPT_VERDICT
+    assert len(commands) == 1
+    command, kwargs = commands[0]
+    assert "exec -p jarvis" in command and "--ephemeral" in command and "-s read-only" in command
+    assert "--color never" in command and f'-C "{tmp_path / "worktree"}"' in command and "-o " in command
+    assert kwargs["stdin"] == subprocess.DEVNULL
+    codex_dirs = list((profile / "tmp").glob("codex-*")) if (profile / "tmp").exists() else []
+    assert codex_dirs == []
 
 
 def test_journal_is_append_only(env):

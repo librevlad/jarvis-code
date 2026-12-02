@@ -69,7 +69,7 @@ def modal_account() -> dict | None:
 
 
 # The second opinion (В3): another provider than the executor's first — the router's "smart" chain, then Zen models.
-DEFAULT_REVIEWERS = ["swarm/smart", "opencode/deepseek-v4.1-flash-free", "opencode/big-pickle"]
+DEFAULT_REVIEWERS = ["swarm/smart", "opencode/deepseek-v4.1-flash-free", "opencode/big-pickle", "codex"]
 REVIEW_MODES = ("best_effort", "required", "off")   # best_effort: nobody answered — accepted, marked "без второго мнения"
 DEFAULT_PROTECTED = ["AGENTS.md", PROJECT_FILE, "tests/acceptance/**", ".github/**", ".gitignore"]
 # Journals may only be appended to: an explicit list in the project config replaces this, [] turns the check off.
