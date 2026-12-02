@@ -19,12 +19,10 @@ import datetime as dt
 import json
 import os
 import re
-import shutil
-import subprocess
 import time
 import uuid
 
-from . import conf, context, db, gates, gitops, procs, project, review, runner
+from . import conf, context, db, gates, gitops, project, review, runner
 
 DEFAULT_PLANNERS = ["codex", "swarm/smart", "opencode/big-pickle"]
 DEFAULT_CRITICS = ["swarm/smart", "opencode/big-pickle", "opencode/deepseek-v4.1-flash-free", "codex"]
@@ -82,39 +80,8 @@ class PlanError(RuntimeError):
 
 # ---- asking models ----------------------------------------------------------------------------------------------
 def ask_codex(prompt: str, wt: str, timeout: int) -> str:
-    """Codex in its read-only sandbox, profile `jarvis` (contractors/install.py); it may read the repository."""
-    codex = shutil.which("codex.cmd") or os.path.join(os.environ.get("APPDATA", ""), "npm", "codex.cmd")
-    if not os.path.exists(codex):
-        raise RuntimeError("codex не установлен")
-    work = os.path.join(conf.PROFILE, "tmp", "codex-" + uuid.uuid4().hex[:8])
-    os.makedirs(work, exist_ok=True)
-    task, answer, log = (os.path.join(work, n) for n in ("task.txt", "answer.txt", "codex.log"))
-    with open(task, "w", encoding="utf-8") as f:
-        f.write(prompt)
-    line = (f'/d /s /c ""{codex}" exec -p jarvis --skip-git-repo-check --ephemeral -s read-only --color never '
-            f'-C "{wt}" -o "{answer}" - < "{task}" > "{log}" 2>&1"')
-    try:
-        p = procs.popen(f"cmd.exe {line}", stdin=subprocess.DEVNULL)
-        try:
-            p.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            procs.kill_tree(p.pid)
-            raise RuntimeError(f"codex не уложился в {timeout} с")
-        text = open(answer, encoding="utf-8").read() if os.path.exists(answer) else ""
-        if p.returncode or not text.strip():
-            tail = open(log, encoding="utf-8", errors="replace").read()[-400:] if os.path.exists(log) else ""
-            raise RuntimeError(f"codex: код {p.returncode}, ответа нет; {tail}")
-        return text
-    finally:
-        for n in (task, answer, log):
-            try:
-                os.remove(n)
-            except OSError:
-                pass
-        try:
-            os.rmdir(work)
-        except OSError:
-            pass
+    """Thin wrapper: Codex review/planner runner lives in review.ask_codex."""
+    return review.ask_codex(prompt, wt, timeout)
 
 
 def ask_opencode(model: str, prompt: str, wt: str, timeout: int, e: dict | None) -> str:

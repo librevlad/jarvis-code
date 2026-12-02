@@ -6,17 +6,21 @@ attempt's packet. The reviewer looks for what tests cannot see: the goal not rea
 known test inputs, dangerous code, rules of the task broken. Style is not a reason to refuse.
 
 A reviewer is reached either through the swarm router's API (models "swarm/<capability>": no OpenCode overhead) or
-through OpenCode with the read-only agent `jc-reviewer` (Zen models answer only inside OpenCode).
+through OpenCode with the read-only agent `jc-reviewer` (Zen models answer only inside OpenCode), or through
+Codex in its read-only sandbox (the last reserve reviewer).
 """
 from __future__ import annotations
 
 import json
 import os
 import re
+import shutil
+import subprocess
 import urllib.error
 import urllib.request
+import uuid
 
-from . import conf, gitops, runner
+from . import conf, gitops, procs, runner
 
 ROUTER = "http://127.0.0.1:18200/v1/chat/completions"
 MAX_DIFF = 40000
@@ -48,10 +52,14 @@ def provider(model: str) -> str:
 
 
 def candidates(reviewers: list, executor: str) -> list:
-    """Another provider first (RFC П3), then other models; never the executor's own model."""
-    other = [r for r in reviewers if provider(r) != provider(executor) and r != executor]
-    same = [r for r in reviewers if provider(r) == provider(executor) and r != executor]
-    return other + same
+    """Another provider first (RFC П3), same provider next, Codex last; never the executor's own model."""
+    ordinary = [r for r in reviewers if r != "codex" and r != executor]
+    other = [r for r in ordinary if provider(r) != provider(executor)]
+    same = [r for r in ordinary if provider(r) == provider(executor)]
+    out = other + same
+    if "codex" in reviewers and executor != "codex":
+        out.append("codex")
+    return out
 
 
 def build(task: dict, wt: str, base: str) -> str:
@@ -115,6 +123,42 @@ def ask_router(model: str, prompt: str, privacy: str = "any", timeout: int = 300
     return ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
 
 
+def ask_codex(prompt: str, wt: str, timeout: int) -> str:
+    """Codex in its read-only sandbox, profile `jarvis` (contractors/install.py); it may read the repository."""
+    codex = shutil.which("codex.cmd") or os.path.join(os.environ.get("APPDATA", ""), "npm", "codex.cmd")
+    if not os.path.exists(codex):
+        raise RuntimeError("codex не установлен")
+    work = os.path.join(conf.PROFILE, "tmp", "codex-" + uuid.uuid4().hex[:8])
+    os.makedirs(work, exist_ok=True)
+    task, answer, log = (os.path.join(work, n) for n in ("task.txt", "answer.txt", "codex.log"))
+    with open(task, "w", encoding="utf-8") as f:
+        f.write(prompt)
+    line = (f'/d /s /c ""{codex}" exec -p jarvis --skip-git-repo-check --ephemeral -s read-only --color never '
+            f'-C "{wt}" -o "{answer}" - < "{task}" > "{log}" 2>&1"')
+    try:
+        p = procs.popen(f"cmd.exe {line}", stdin=subprocess.DEVNULL)
+        try:
+            p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            procs.kill_tree(p.pid)
+            raise RuntimeError(f"codex не уложился в {timeout} с")
+        text = open(answer, encoding="utf-8").read() if os.path.exists(answer) else ""
+        if p.returncode or not text.strip():
+            tail = open(log, encoding="utf-8", errors="replace").read()[-400:] if os.path.exists(log) else ""
+            raise RuntimeError(f"codex: код {p.returncode}, ответа нет; {tail}")
+        return text
+    finally:
+        for n in (task, answer, log):
+            try:
+                os.remove(n)
+            except OSError:
+                pass
+        try:
+            os.rmdir(work)
+        except OSError:
+            pass
+
+
 def ask_opencode(model: str, prompt: str, wt: str, timeout: int, e: dict | None) -> str:
     os.makedirs(os.path.join(wt, ".jc"), exist_ok=True)
     with open(os.path.join(wt, ".jc", "REVIEW.md"), "w", encoding="utf-8", newline="\n") as f:
@@ -127,6 +171,8 @@ def ask_opencode(model: str, prompt: str, wt: str, timeout: int, e: dict | None)
 
 
 def ask(model: str, prompt: str, wt: str, timeout: int, e: dict | None, privacy: str) -> str:
+    if model == "codex":
+        return ask_codex(SYSTEM + "\n\n" + prompt, wt, timeout)
     if provider(model) == "swarm":
         return ask_router(model, prompt, privacy, timeout)
     return ask_opencode(model, prompt, wt, timeout, e)
